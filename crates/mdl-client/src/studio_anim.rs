@@ -1,0 +1,2485 @@
+//! Skinned StudioModel path: `.mdl` bones and sequences → engine animation
+//! resources (`v1:anim:skeleton_build`, `v1:anim:bind_set`,
+//! `v1:anim:animation_build`), client entities with `SkinnedMesh3D` +
+//! `AnimationPlayer` under the replicated `StudioModel` entity; the bone
+//! palettes are written by the engine playback system, sequence selection is
+//! the replicated hot `StudioAnim { sequence: u32 }` component.
+//!
+//! Differences from the static path (`crate::visual::load_studio_model`):
+//!
+//! * Vertex buffer is the 64-byte `legacy_skinned` layout
+//!   (position/normal/uv + joints uint4 + weights float4). `JOINTS_0` is the
+//!   bone index from the submodel vertinfo; weights `(1,0,0,0)` — the MDL
+//!   binding is rigid, one bone per vertex.
+//! * Positions/normals are built from the RAW file data in model space
+//!   WITHOUT the temporary +90° yaw the static parser bakes into the vertices
+//!   (`[-y, x, z]`). No yaw compensation is needed in the skeleton root/entity
+//!   and none is done on purpose: the +90° yaw lives in the sequences
+//!   themselves — `standfan.mdl`'s root bone 0 `fan` animates the yaw channel
+//!   (value[5]) with `32767 × scale ≈ +90°` in ALL 7 sequences, so playing any
+//!   clip brings the model into the same space the static parser bakes the
+//!   vertices into. The only consequence is that while the palette is still
+//!   identity (the first frame before the animation system's first tick), the
+//!   mesh stands in the raw rest pose.
+//! * The `mstudioseqdesc_t` format of pxstudiomdl files is extended to 176
+//!   bytes (112 for classic); the fps/flags/numframes offsets match in both,
+//!   only animindex differs (92 vs 124) — the stride is detected by
+//!   validating the whole table. animvalue values are signed i16 (as in
+//!   HLSDK); the span decode is 1:1 with `CalcBonePosition`/`CalcBoneQuaternion`
+//!   (s = 0).
+//!
+//! `player_frame` (StudioModel, set by the spawner; semantics: "legacy player
+//! model frame"): player models are authored in a different frame than normal
+//! props — origin at the hull center (waist) and +90° yaw. The model is not
+//! re-authored: rest/inverse-bind/mesh stay as authored, one rigid frame
+//! F = Rz(+90°) + a z lift ≈ +36.64 enters through the clip root keys (palette
+//! = F ∘ Xash skinner). Plus the mesh is split into body/head parts by the
+//! subtree of the "Bip01 Head" bone (the LocalPlayer mask). See `build_model`
+//! / `normalize_player_rig`.
+//!
+//! Resources are cached per model (path), not per entity: skeleton,
+//! inverse-bind palette, clips and skinned meshes are shared by all entities
+//! of the model (refcount). The bone buffer is per ENTITY (each instance has
+//! its own palette: different sequences/phases in one buffer would corrupt
+//! each other).
+
+use std::collections::{HashMap, HashSet};
+
+use deerpunk_engine_sdk::engine::components::{
+    AnimLoopMode, AnimationPlayer, MeshGroup, MultiMesh3D, SkinnedMesh3D, TransformComponent,
+};
+use deerpunk_engine_sdk::engine::material::{MaterialHandle, MeshUniformAux};
+use deerpunk_engine_sdk::engine::resource::mesh::Mesh;
+use deerpunk_engine_sdk::engine::resource::mesh_handle::MeshHandle;
+use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
+use glam::Mat4;
+use gold_mdl_common::components::StudioAnim;
+use gold_mdl_common::STUDIO_NF_ADDITIVE;
+
+use crate::studio_light::StudioLight;
+use crate::visual::StudioVisual;
+
+/// Skinned variant of the studio shader (gamedir `shaders/studio_skinned.wgsl`):
+/// the same LightDemo light (baked + clustered point) as `studio.wgsl`, but
+/// the `skinned` family and the 64-byte vertex layout with a palette at group
+/// 0 binding 1.
+const SKINNED_SHADER: &str = "file://shaders/studio_skinned.wgsl";
+/// Additive variant (`STUDIO_NF_ADDITIVE` textures), see `SKINNED_SHADER`.
+const SKINNED_SHADER_ADDITIVE: &str = "file://shaders/studio_skinned_additive.wgsl";
+
+/// Quaternion Rz(+90°) (x, y, z, w): canonicalizes the HL rig into the
+/// entity frame (+Y forward at yaw 0) — the same as the [+90° yaw] of the
+/// static path.
+const RZ90_QUAT: [f32; 4] = [
+    0.0,
+    0.0,
+    std::f32::consts::FRAC_1_SQRT_2,
+    std::f32::consts::FRAC_1_SQRT_2,
+];
+
+// --- .mdl section offsets (studiohdr_t, see gold-mdl-common) ---------------
+
+const HDR_NUM_BONES: usize = 140;
+const HDR_BONE_INDEX: usize = 144;
+const HDR_NUM_SEQ: usize = 164;
+const HDR_SEQ_INDEX: usize = 168;
+const HDR_NUM_SEQ_GROUPS: usize = 172;
+const HDR_NUM_TEXTURES: usize = 180;
+const HDR_TEXTURE_INDEX: usize = 184;
+const HDR_NUM_SKIN_REF: usize = 192;
+const HDR_NUM_SKIN_FAMILIES: usize = 196;
+const HDR_SKIN_INDEX: usize = 200;
+const HDR_NUM_BODYPARTS: usize = 204;
+const HDR_BODYPART_INDEX: usize = 208;
+const HEADER_SIZE: usize = 244;
+
+const BONE_SIZE: usize = 112; // name[32] parent flags ctrl[6] value[6] scale[6]
+const TEXTURE_SIZE: usize = 80; // name[64] flags width height index
+const BODYPART_SIZE: usize = 76; // name[64] nummodels base modelindex
+const MODEL_SIZE: usize = 112; // name[64] type boundingradius nummesh …
+const MESH_SIZE: usize = 20; // numtris triindex skinref numnorms flags
+const SEQ_STRIDE_CLASSIC: usize = 112;
+const SEQ_STRIDE_PX: usize = 176; // pxstudiomdl: extended descriptor
+
+/// 64-byte skinned engine vertex layout (`legacy_skinned`).
+const SKINNED_STRIDE: usize = 64;
+
+/// Crossfade between base sequences (idle↔walk etc.).
+const SEQ_FADE_SECONDS: f32 = 0.15;
+
+type Matrix3x4 = [[f32; 4]; 3];
+
+// --- raw .mdl: bones + sequences + skinned meshes --------------------------
+
+struct MdlBone {
+    /// Bone name from the file (for the head/neck look driver).
+    name: String,
+    parent: i16,
+    /// File rest values (r, p, y in radians). NOT mutated: they anchor the
+    /// animation deltas (`anim = rest + raw·scale`) and the rest poses; even
+    /// player_frame leaves them alone (the player-model frame enters through
+    /// the clips).
+    value: [f32; 6],
+    scale: [f32; 6],
+    /// Rest local of the bone = bone_local_matrix(value), as in the file.
+    /// Source of the skeleton rest pose.
+    rest_local: Matrix3x4,
+    /// Rest local quaternion (from value), as in the file.
+    rest_quat: [f32; 4],
+    /// Rest-pose world matrix in the AUTHORED model space, column-vector
+    /// semantics, translation in column 3.
+    world: Matrix3x4,
+}
+
+/// One studio sequence, as parsed for the skinned path.
+pub struct MdlSeq {
+    /// Sequence label (for logs; the 0/1/4 mapping is by index, not label).
+    pub label: String,
+    pub fps: f32,
+    pub looping: bool,
+    pub numframes: u32,
+    /// `mstudioseqdesc_t.linearmovement.x` — path per cycle (units);
+    /// 0 — cycle in place (idle/aim) or the field is un-authored. Drives the
+    /// gait clock by distance: rate = v·duration/stride (legacy gaitframe +=
+    /// movement/linearmovement). Read at @76 in both descriptor strides;
+    /// non-finite/negative counts as absent (0).
+    pub stride: f32,
+    /// Absolute offset of the sequence's mstudioanim_t block in the file.
+    pub animindex: usize,
+}
+
+struct SubModel {
+    /// Bone of each vertex (vertinfo).
+    vertinfo: Vec<u8>,
+    /// Vertices/normals baked with the bone rest pose, WITHOUT +90° yaw.
+    verts: Vec<[f32; 3]>,
+    norms: Vec<[f32; 3]>,
+    meshes: Vec<RawMesh>,
+}
+
+struct RawMesh {
+    /// (vertex, normal, s, t) corners of the command stream.
+    corners: Vec<(u16, u16, i16, i16)>,
+    /// Triangles as indices into `corners` (native CW winding of the file).
+    tris: Vec<[u16; 3]>,
+    skinref: usize,
+}
+
+struct Bodypart {
+    /// Bodypart name from the file (`body`/`legs`/`hands`/`head` for the
+    /// player) — the first-person mask disables `hands`/`head` by name
+    /// (legacy `FP_HIDE_HANDS_HEAD`).
+    name: String,
+    base: u32,
+    nummodels: u32,
+    models: Vec<SubModel>,
+}
+
+/// Everything the skinned path needs from one .mdl.
+struct MdlAnim {
+    bones: Vec<MdlBone>,
+    sequences: Vec<MdlSeq>,
+    /// Skin-family rows (texture-index remaps).
+    skins: Vec<Vec<u16>>,
+    bodyparts: Vec<Bodypart>,
+    /// (width, height) per texture index — for UV normalization.
+    tex_sizes: Vec<(u32, u32)>,
+    /// player_frame: the standing constant root lift (bind z − seq 0 frame 0
+    /// root z, ≈ the hull-center to standing-sole distance). FALLBACK for
+    /// poses with a lifted sole (jumps); the working compensation is now
+    /// measured per frame from the sole (`build_clip_keys`).
+    /// 0.0 = normalization off.
+    root_z_lift: f32,
+    /// player_frame: rest/clip roots canonicalized ([`normalize_player_rig`]):
+    /// the same Rz(+90°) ∘ local applied to every clip root key as to the
+    /// rest local, otherwise the palette (pose ∘ inverse-bind) would not match.
+    root_canon: bool,
+}
+
+fn angle_quaternion(angles: [f32; 3]) -> [f32; 4] {
+    // GoldSrc AngleQuaternion (HLSDK utils/common/mathlib.c): (roll, pitch,
+    // yaw) → (x, y, z, w). The signs of the mixed Y/Z terms are critical: the
+    // ordinary Rx⊗Ry⊗Rz product matches on single axes (standing clips are
+    // almost indistinguishable) but diverges from the authored convention by
+    // 100°+ on combined large angles (pelvis/legs in crouch clips) — the model
+    // flips inside out.
+    let (sy, cy) = (angles[2] * 0.5).sin_cos();
+    let (sp, cp) = (angles[1] * 0.5).sin_cos();
+    let (sr, cr) = (angles[0] * 0.5).sin_cos();
+    [
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy,
+    ]
+}
+
+fn quaternion_matrix(q: [f32; 4]) -> Matrix3x4 {
+    // GoldSrc QuaternionMatrix: the standard rotation matrix R(q) for
+    // column-vector `v' = R·v`, translation in column 3.
+    let [x, y, z, w] = q;
+    [
+        [
+            1.0 - 2.0 * y * y - 2.0 * z * z,
+            2.0 * x * y - 2.0 * z * w,
+            2.0 * x * z + 2.0 * y * w,
+            0.0,
+        ],
+        [
+            2.0 * x * y + 2.0 * z * w,
+            1.0 - 2.0 * x * x - 2.0 * z * z,
+            2.0 * y * z - 2.0 * x * w,
+            0.0,
+        ],
+        [
+            2.0 * x * z - 2.0 * y * w,
+            2.0 * y * z + 2.0 * x * w,
+            1.0 - 2.0 * x * x - 2.0 * y * y,
+            0.0,
+        ],
+    ]
+}
+
+fn bone_local_matrix(value: &[f32; 6]) -> Matrix3x4 {
+    let mut m = quaternion_matrix(angle_quaternion([value[3], value[4], value[5]]));
+    m[0][3] = value[0];
+    m[1][3] = value[1];
+    m[2][3] = value[2];
+    m
+}
+
+/// `out = parent ∘ local`.
+fn concat_transforms(parent: &Matrix3x4, local: &Matrix3x4) -> Matrix3x4 {
+    let mut out = [[0.0f32; 4]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = parent[r][0] * local[0][c]
+                + parent[r][1] * local[1][c]
+                + parent[r][2] * local[2][c];
+        }
+        out[r][3] = parent[r][0] * local[0][3]
+            + parent[r][1] * local[1][3]
+            + parent[r][2] * local[2][3]
+            + parent[r][3];
+    }
+    out
+}
+
+/// Invert (R|t) with orthonormal R — the rest bone worlds are purely
+/// rotational, no general 3x4 inverse needed.
+fn invert_rigid(m: &Matrix3x4) -> Matrix3x4 {
+    let mut out = [[0.0f32; 4]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = m[c][r];
+        }
+    }
+    let t = [m[0][3], m[1][3], m[2][3]];
+    for r in 0..3 {
+        out[r][3] = -(out[r][0] * t[0] + out[r][1] * t[1] + out[r][2] * t[2]);
+    }
+    out
+}
+
+/// Values of all 6 channels of bone `i` at the whole frame `frame` of a
+/// sequence (semantics of HLSDK `CalcBonePosition`/`CalcBoneQuaternion` at
+/// s = 0): an unanimated channel stays at the bone rest value.
+fn sample_bone_value(data: &[u8], seq: &MdlSeq, bone: &MdlBone, i: usize, frame: u32) -> [f32; 6] {
+    let mut out = bone.value;
+    for ch in 0..6 {
+        if let Ok(Some(raw)) = sample_channel(data, seq.animindex, i, ch, frame) {
+            out[ch] = bone.value[ch] + raw * bone.scale[ch];
+        }
+    }
+    out
+}
+
+fn transform_point(m: &Matrix3x4, p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+    ]
+}
+
+fn rotate_vector(m: &Matrix3x4, n: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * n[0] + m[0][1] * n[1] + m[0][2] * n[2],
+        m[1][0] * n[0] + m[1][1] * n[1] + m[1][2] * n[2],
+        m[2][0] * n[0] + m[2][1] * n[1] + m[2][2] * n[2],
+    ]
+}
+
+/// String reader with bounds checks (mirror of `Rd` in gold-mdl-common).
+struct Rd<'a> {
+    data: &'a [u8],
+    label: &'a str,
+}
+
+impl<'a> Rd<'a> {
+    fn err(&self, what: impl std::fmt::Display) -> String {
+        format!("{}: {}", self.label, what)
+    }
+
+    fn span(&self, off: usize, len: usize, what: &str) -> Result<&'a [u8], String> {
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| self.err(format!("{what} range {off}+{len} overflows")))?;
+        self.data.get(off..end).ok_or_else(|| {
+            self.err(format!(
+                "{what} at {off} needs {len} bytes but the file ends at {}",
+                self.data.len()
+            ))
+        })
+    }
+
+    fn u32(&self, off: usize) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(
+            self.span(off, 4, "dword")?.try_into().unwrap(),
+        ))
+    }
+
+    fn i32(&self, off: usize) -> Result<i32, String> {
+        Ok(i32::from_le_bytes(
+            self.span(off, 4, "dword")?.try_into().unwrap(),
+        ))
+    }
+
+    fn f32(&self, off: usize) -> Result<f32, String> {
+        Ok(f32::from_le_bytes(
+            self.span(off, 4, "float")?.try_into().unwrap(),
+        ))
+    }
+
+    fn u16(&self, off: usize) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(
+            self.span(off, 2, "short")?.try_into().unwrap(),
+        ))
+    }
+}
+
+/// Reads the .mdl sections the skinned renderer needs: bones (rest +
+/// parents), sequences (fps/flags/frames/animindex, stride 112|176 auto),
+/// skin tables and the raw bodypart→submodel data (vertinfo + vertices/
+/// normals in the rest pose, WITHOUT +90° yaw). Does not read textures —
+/// `gold_mdl_common::load` decodes those.
+fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
+    let rd = Rd { data: bytes, label };
+    if bytes.len() < HEADER_SIZE {
+        return Err(rd.err(format!(
+            "truncated: {} bytes, need at least the {HEADER_SIZE}-byte header",
+            bytes.len()
+        )));
+    }
+    if &bytes[0..4] != b"IDST" {
+        return Err(rd.err(format!(
+            "bad magic {:?}, expected \"IDST\" (studiomdl v10)",
+            String::from_utf8_lossy(&bytes[0..4])
+        )));
+    }
+    let version = rd.u32(4)?;
+    if version != 10 {
+        return Err(rd.err(format!("unsupported studio version {version}, expected 10")));
+    }
+
+    let num_bones = rd.u32(HDR_NUM_BONES)? as usize;
+    let bone_index = rd.u32(HDR_BONE_INDEX)? as usize;
+    let num_seq = rd.u32(HDR_NUM_SEQ)? as usize;
+    let seq_index = rd.u32(HDR_SEQ_INDEX)? as usize;
+    if rd.u32(HDR_NUM_SEQ_GROUPS)? != 1 {
+        return Err(rd.err("multi-group sequences are not supported (animindex is group-relative)"));
+    }
+    let num_skin_ref = rd.u32(HDR_NUM_SKIN_REF)? as usize;
+    let num_skin_families = rd.u32(HDR_NUM_SKIN_FAMILIES)? as usize;
+    let skin_index = rd.u32(HDR_SKIN_INDEX)? as usize;
+    let num_bodyparts = rd.u32(HDR_NUM_BODYPARTS)? as usize;
+    let bodypart_index = rd.u32(HDR_BODYPART_INDEX)? as usize;
+
+    if num_bones == 0 {
+        return Err(rd.err("model has no bones — nothing to skin"));
+    }
+    if num_seq == 0 {
+        return Err(rd.err("model has no sequences — nothing to animate"));
+    }
+    if num_seq > 256 {
+        return Err(rd.err(format!("unreasonable sequence count {num_seq}")));
+    }
+
+    // --- bones: rest locals (value[6]) + rest world in the raw space -------
+    let bone_span = rd.span(bone_index, num_bones * BONE_SIZE, "bone array")?;
+    let mut bones: Vec<MdlBone> = Vec::with_capacity(num_bones);
+    for i in 0..num_bones {
+        let base = i * BONE_SIZE;
+        let parent = i32::from_le_bytes(bone_span[base + 32..base + 36].try_into().unwrap());
+        let mut value = [0.0f32; 6];
+        let mut scale = [0.0f32; 6];
+        for j in 0..6 {
+            value[j] = f32::from_le_bytes(
+                bone_span[base + 64 + j * 4..base + 68 + j * 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            scale[j] = f32::from_le_bytes(
+                bone_span[base + 88 + j * 4..base + 92 + j * 4]
+                    .try_into()
+                    .unwrap(),
+            );
+        }
+        let local = bone_local_matrix(&value);
+        let world = if parent < 0 {
+            local
+        } else {
+            let parent = parent as usize;
+            if parent >= i {
+                return Err(rd.err(format!("bone {i} has forward/self parent {parent}")));
+            }
+            concat_transforms(&bones[parent].world, &local)
+        };
+        bones.push(MdlBone {
+            name: String::from_utf8_lossy(
+                bone_span[base..base + 32]
+                    .split(|&b| b == 0)
+                    .next()
+                    .unwrap_or(&[]),
+            )
+            .into_owned(),
+            parent: parent as i16,
+            value,
+            scale,
+            rest_local: local,
+            rest_quat: angle_quaternion([value[3], value[4], value[5]]),
+            world,
+        });
+    }
+
+    // --- sequences: stride 112 (classic) or 176 (pxstudiomdl) --------------
+    // fps/flags/numframes are at the same offsets in both, animindex differs
+    // (92 vs 124). Validate the WHOLE table: label, fps, frames, animindex
+    // inside the file.
+    let mut seq_stride = 0usize;
+    let mut animindex_off = 0usize;
+    'stride: for (stride, aoff) in [(SEQ_STRIDE_CLASSIC, 92usize), (SEQ_STRIDE_PX, 124usize)] {
+        let Ok(table) = rd.span(seq_index, num_seq * stride, "sequence table") else {
+            continue;
+        };
+        let mut ok = num_seq > 0;
+        for s in 0..num_seq {
+            let q = s * stride;
+            let label_ok = table[q..q + 32]
+                .split(|&b| b == 0)
+                .next()
+                .is_some_and(|l| l.iter().all(|&b| (0x20..0x7f).contains(&b)));
+            let fps = f32::from_le_bytes(table[q + 32..q + 36].try_into().unwrap());
+            let numframes = u32::from_le_bytes(table[q + 56..q + 60].try_into().unwrap());
+            let animindex =
+                u32::from_le_bytes(table[q + aoff..q + aoff + 4].try_into().unwrap()) as usize;
+            if !label_ok
+                || !fps.is_finite()
+                || fps <= 0.0
+                || fps > 1000.0
+                || numframes == 0
+                || numframes > 100_000
+                || animindex == 0
+                || animindex + num_bones * 12 > bytes.len()
+            {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            seq_stride = stride;
+            animindex_off = aoff;
+            break 'stride;
+        }
+    }
+    if seq_stride == 0 {
+        return Err(rd.err("sequence table does not decode as 112- or 176-byte descriptors"));
+    }
+    let mut sequences = Vec::with_capacity(num_seq);
+    for s in 0..num_seq {
+        let q = seq_index + s * seq_stride;
+        let label = String::from_utf8_lossy(
+            rd.span(q, 32, "sequence label")?
+                .split(|&b| b == 0)
+                .next()
+                .unwrap_or(&[]),
+        )
+        .into_owned();
+        let fps = rd.f32(q + 32)?;
+        let flags = rd.u32(q + 36)?;
+        let numframes = rd.u32(q + 56)?;
+        let animindex = rd.u32(q + animindex_off)? as usize;
+        // linearmovement.x at @76 in both strides.
+        let stride = rd.f32(q + 76).unwrap_or(0.0);
+        let stride = if stride.is_finite() && stride > 0.0 {
+            stride
+        } else {
+            0.0
+        };
+        // Flag bit 0 = STUDIO_LOOPING (as in HLSDK studio.h).
+        sequences.push(MdlSeq {
+            label,
+            fps,
+            looping: flags & 1 != 0,
+            numframes,
+            stride,
+            animindex,
+        });
+    }
+
+    // --- texture sizes (for UVs; RGBA decode stays in gold-mdl-common) -----
+    let num_textures = rd.u32(HDR_NUM_TEXTURES)? as usize;
+    let texture_index = rd.u32(HDR_TEXTURE_INDEX)? as usize;
+    let tex_span = rd.span(texture_index, num_textures * TEXTURE_SIZE, "texture array")?;
+    let mut tex_sizes = Vec::with_capacity(num_textures);
+    for i in 0..num_textures {
+        let base = i * TEXTURE_SIZE;
+        let width = u32::from_le_bytes(tex_span[base + 68..base + 72].try_into().unwrap());
+        let height = u32::from_le_bytes(tex_span[base + 72..base + 76].try_into().unwrap());
+        tex_sizes.push((width, height));
+    }
+
+    // --- skin families ------------------------------------------------------
+    if (num_skin_ref == 0) != (num_skin_families == 0) {
+        return Err(rd.err(format!(
+            "inconsistent skin table: {num_skin_families} families × {num_skin_ref} refs"
+        )));
+    }
+    if num_skin_ref == 0 {
+        return Err(rd.err("model has no skin table — skinned path needs resolved textures"));
+    }
+    let mut skins = Vec::with_capacity(num_skin_families);
+    if num_skin_ref > 0 {
+        let skin_span = rd.span(
+            skin_index,
+            num_skin_families * num_skin_ref * 2,
+            "skin table",
+        )?;
+        for family in 0..num_skin_families {
+            let mut row = Vec::with_capacity(num_skin_ref);
+            for r in 0..num_skin_ref {
+                let v = u16::from_le_bytes(
+                    skin_span[(family * num_skin_ref + r) * 2..][..2]
+                        .try_into()
+                        .unwrap(),
+                );
+                row.push(v);
+            }
+            skins.push(row);
+        }
+    }
+
+    // --- bodyparts → submodels: vertinfo + raw vertices/normals -------------
+    // Validate the table range (fields below are read through rd.i32).
+    rd.span(
+        bodypart_index,
+        num_bodyparts * BODYPART_SIZE,
+        "bodypart array",
+    )?;
+    let mut bodyparts = Vec::with_capacity(num_bodyparts);
+    for i in 0..num_bodyparts {
+        let base = i * BODYPART_SIZE;
+        let name = String::from_utf8_lossy(
+            rd.span(bodypart_index + base, 64, &format!("bodypart {i} name"))?
+                .split(|&b| b == 0)
+                .next()
+                .unwrap_or(&[]),
+        )
+        .into_owned();
+        let nummodels = rd.i32(bodypart_index + base + 64)?;
+        let group_base = rd.u32(bodypart_index + base + 68)?;
+        let model_index = rd.i32(bodypart_index + base + 72)?;
+        if group_base == 0 {
+            return Err(rd.err(format!("bodypart {i} has base 0")));
+        }
+        let model_span = rd.span(
+            model_index as usize,
+            nummodels.max(0) as usize * MODEL_SIZE,
+            &format!("bodypart {i} submodel array"),
+        )?;
+        let mut models = Vec::with_capacity(nummodels.max(0) as usize);
+        for m in 0..nummodels.max(0) as usize {
+            let mbase = m * MODEL_SIZE;
+            let nummesh =
+                i32::from_le_bytes(model_span[mbase + 72..mbase + 76].try_into().unwrap());
+            let meshindex =
+                i32::from_le_bytes(model_span[mbase + 76..mbase + 80].try_into().unwrap());
+            let numverts =
+                i32::from_le_bytes(model_span[mbase + 80..mbase + 84].try_into().unwrap());
+            let vertinfoindex =
+                i32::from_le_bytes(model_span[mbase + 84..mbase + 88].try_into().unwrap());
+            let vertindex =
+                i32::from_le_bytes(model_span[mbase + 88..mbase + 92].try_into().unwrap());
+            let numnorms =
+                i32::from_le_bytes(model_span[mbase + 92..mbase + 96].try_into().unwrap());
+            let norminfoindex =
+                i32::from_le_bytes(model_span[mbase + 96..mbase + 100].try_into().unwrap());
+            let normindex =
+                i32::from_le_bytes(model_span[mbase + 100..mbase + 104].try_into().unwrap());
+            if nummesh < 0 || numverts < 0 || numnorms < 0 {
+                return Err(rd.err(format!(
+                    "bodypart {i} submodel {m} has negative counts ({nummesh} meshes, {numverts} verts, {numnorms} norms)"
+                )));
+            }
+            let (nummesh, numverts, numnorms) =
+                (nummesh as usize, numverts as usize, numnorms as usize);
+            let vertinfo = rd
+                .span(
+                    vertinfoindex as usize,
+                    numverts,
+                    &format!("bodypart {i} submodel {m} vertex bone info"),
+                )?
+                .to_vec();
+            let norminfo = rd
+                .span(
+                    norminfoindex as usize,
+                    numnorms,
+                    &format!("bodypart {i} submodel {m} normal bone info"),
+                )?
+                .to_vec();
+            for (which, info) in [("vertex", &vertinfo[..]), ("normal", &norminfo[..])] {
+                if let Some(&b) = info.iter().find(|&&b| b as usize >= num_bones) {
+                    return Err(rd.err(format!(
+                        "bodypart {i} submodel {m}: {which} references bone {b} of {num_bones}"
+                    )));
+                }
+            }
+            // Vertices/normals in the rest pose of the matching bone — as in
+            // gold-mdl-common, but WITHOUT the final [-y, x, z] (+90° yaw).
+            let vert_data = rd.span(
+                vertindex as usize,
+                numverts * 12,
+                &format!("bodypart {i} submodel {m} vertices"),
+            )?;
+            let mut verts = Vec::with_capacity(numverts);
+            for v in 0..numverts {
+                let raw: [u8; 12] = vert_data[v * 12..v * 12 + 12].try_into().unwrap();
+                let [x, y, z] = [
+                    f32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                    f32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                    f32::from_le_bytes(raw[8..12].try_into().unwrap()),
+                ];
+                verts.push(transform_point(
+                    &bones[vertinfo[v] as usize].world,
+                    [x, y, z],
+                ));
+            }
+            let norm_data = rd.span(
+                normindex as usize,
+                numnorms * 12,
+                &format!("bodypart {i} submodel {m} normals"),
+            )?;
+            let mut norms = Vec::with_capacity(numnorms);
+            for n in 0..numnorms {
+                let raw: [u8; 12] = norm_data[n * 12..n * 12 + 12].try_into().unwrap();
+                let [x, y, z] = [
+                    f32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                    f32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                    f32::from_le_bytes(raw[8..12].try_into().unwrap()),
+                ];
+                norms.push(rotate_vector(&bones[norminfo[n] as usize].world, [x, y, z]));
+            }
+            let mesh_span = rd.span(
+                meshindex as usize,
+                nummesh * MESH_SIZE,
+                &format!("bodypart {i} submodel {m} mesh array"),
+            )?;
+            let mut meshes = Vec::with_capacity(nummesh);
+            for k in 0..nummesh {
+                let kbase = k * MESH_SIZE;
+                let numtris = i32::from_le_bytes(mesh_span[kbase..kbase + 4].try_into().unwrap());
+                let triindex =
+                    i32::from_le_bytes(mesh_span[kbase + 4..kbase + 8].try_into().unwrap());
+                let skinref =
+                    u32::from_le_bytes(mesh_span[kbase + 8..kbase + 12].try_into().unwrap())
+                        as usize;
+                if numtris < 0 {
+                    return Err(rd.err(format!(
+                        "bodypart {i} submodel {m} mesh {k} has negative triangle count {numtris}"
+                    )));
+                }
+                if num_skin_ref > 0 && skinref >= num_skin_ref {
+                    return Err(rd.err(format!(
+                        "bodypart {i} submodel {m} mesh {k}: skinref {skinref} >= {num_skin_ref} skin refs"
+                    )));
+                }
+                let (corners, tris) =
+                    decode_tri_stream(&rd, triindex as usize, numverts, numnorms)?;
+                if tris.len() != numtris as usize {
+                    return Err(rd.err(format!(
+                        "bodypart {i} submodel {m} mesh {k}: stream decodes to {} triangles, header says {numtris}",
+                        tris.len()
+                    )));
+                }
+                meshes.push(RawMesh {
+                    corners,
+                    tris,
+                    skinref,
+                });
+            }
+            models.push(SubModel {
+                vertinfo,
+                verts,
+                norms,
+                meshes,
+            });
+        }
+        bodyparts.push(Bodypart {
+            name,
+            base: group_base,
+            nummodels: nummodels.max(0) as u32,
+            models,
+        });
+    }
+
+    Ok(MdlAnim {
+        bones,
+        sequences,
+        skins,
+        bodyparts,
+        tex_sizes,
+        root_z_lift: 0.0,
+        root_canon: false,
+    })
+}
+
+/// Triangle command stream (1:1 with gold-mdl-common's `decode_tri_stream`):
+/// an i16 count (negative = fan, positive = strip, 0 = end), then `|count|`
+/// quads `(vertex, normal, s, t)`. Strip→list flips the vertex order every
+/// other triangle, fan — a fan; returns the corners and triangles (indices
+/// into corners, native CW winding of the file — the CW→CCW flip is done by
+/// the part builder).
+fn decode_tri_stream(
+    rd: &Rd,
+    start: usize,
+    num_verts: usize,
+    num_norms: usize,
+) -> Result<(Vec<(u16, u16, i16, i16)>, Vec<[u16; 3]>), String> {
+    let mut corners: Vec<(u16, u16, i16, i16)> = Vec::new();
+    let mut tris: Vec<[u16; 3]> = Vec::new();
+    let mut pos = start;
+    loop {
+        let count = rd.u16(pos)? as i16;
+        pos += 2;
+        if count == 0 {
+            break;
+        }
+        let fan = count < 0;
+        let len = count.unsigned_abs() as usize;
+        let first = corners.len();
+        for _ in 0..len {
+            let quad: [u8; 8] = rd.span(pos, 8, "triangle command")?.try_into().unwrap();
+            pos += 8;
+            let vi = u16::from_le_bytes(quad[0..2].try_into().unwrap());
+            let ni = u16::from_le_bytes(quad[2..4].try_into().unwrap());
+            let s = i16::from_le_bytes(quad[4..6].try_into().unwrap());
+            let t = i16::from_le_bytes(quad[6..8].try_into().unwrap());
+            if vi as usize >= num_verts {
+                return Err(rd.err(format!(
+                    "triangle stream at {start}: vertex index {vi} >= {num_verts}"
+                )));
+            }
+            if ni as usize >= num_norms {
+                return Err(rd.err(format!(
+                    "triangle stream at {start}: normal index {ni} >= {num_norms}"
+                )));
+            }
+            corners.push((vi, ni, s, t));
+        }
+        let idx: Vec<usize> = (first..corners.len()).collect();
+        if fan {
+            for i in 1..idx.len().saturating_sub(1) {
+                tris.push([idx[0] as u16, idx[i] as u16, idx[i + 1] as u16]);
+            }
+        } else {
+            for (i, w) in idx.windows(3).enumerate() {
+                if i % 2 == 0 {
+                    tris.push([w[0] as u16, w[1] as u16, w[2] as u16]);
+                } else {
+                    tris.push([w[1] as u16, w[0] as u16, w[2] as u16]);
+                }
+            }
+        }
+    }
+    Ok((corners, tris))
+}
+
+// --- sequence frames → clips -----------------------------------------------
+
+/// Value of channel `ch` of bone `bone` at the whole frame `frame` of a
+/// sequence (semantics of HLSDK `CalcBonePosition`/`CalcBoneQuaternion` at
+/// s = 0): `None` — the channel is unanimated (offset 0), use the rest value.
+fn sample_channel(
+    data: &[u8],
+    animindex: usize,
+    bone: usize,
+    ch: usize,
+    frame: u32,
+) -> Result<Option<f32>, String> {
+    let base = animindex + bone * 12;
+    let off = u16::from_le_bytes(
+        data.get(base + ch * 2..base + ch * 2 + 2)
+            .ok_or("anim block out of range")?
+            .try_into()
+            .unwrap(),
+    );
+    if off == 0 {
+        return Ok(None);
+    }
+    let mut p = base + off as usize;
+    let mut k = frame;
+    // Spans (valid, total): walk while the frame is outside the current span.
+    while p + 2 <= data.len() {
+        let header = u16::from_le_bytes(data[p..p + 2].try_into().unwrap());
+        let valid = (header & 0xFF) as u32;
+        let total = (header >> 8) as u32;
+        if total == 0 {
+            break; // corrupt tail — hold the last value
+        }
+        if total <= k {
+            k -= total;
+            p += 2 + valid as usize * 2;
+            continue;
+        }
+        // Frame inside the span: values start at the 1st u16 after the header;
+        // beyond valid — the last valid one (hold).
+        let idx = k.min(valid.saturating_sub(1)) as usize;
+        let value = i16::from_le_bytes(data[p + 2 + idx * 2..p + 4 + idx * 2].try_into().unwrap());
+        return Ok(Some(value as f32));
+    }
+    Ok(Some(0.0)) // data ended before the frame — zero delta
+}
+
+/// Clip keys (12 f32: track i32, time, t xyz, q xyzw, scale xyz) for one
+/// sequence: per-frame sampling of every channel of every bone, 1:1 with
+/// HLSDK `CalcBonePosition`/`CalcBoneQuaternion` at s = 0 (the engine
+/// interpolates between keys itself). Signed i16 values × bone.scale +
+/// bone.value. Looping sequences get an extra key at `t = duration` with the
+/// frame-0 pose — a smooth cycle wrap.
+fn build_clip_keys(mdl: &MdlAnim, data: &[u8], seq: usize) -> Option<(f32, u32, Vec<f32>)> {
+    let seq = &mdl.sequences[seq];
+    let fps = if seq.fps > 0.0 { seq.fps } else { return None };
+    let numframes = seq.numframes;
+    // GoldSrc loops numframes−1 frames: exporters duplicate frame 0 as the
+    // last authored frame, so playing all numframes frames holds the first
+    // pose for two frame-times every cycle — the hitch in every loop.
+    let loop_frames = if seq.looping {
+        numframes.saturating_sub(1).max(1)
+    } else {
+        numframes
+    };
+    let duration = loop_frames as f32 / fps;
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    // player_frame: the file origin = HULL CENTER (lower in a crouch — the
+    // center-to-sole distance depends on the pose), the entity origin = FLOOR.
+    // So the root lift is measured from POSES: lift(f) = −(min z of the
+    // vertices in the authored world of the frame, HLSDK math) — the sole
+    // stands on the origin. Poses with a moving sole (jumps/flight: max−min >
+    // SOLE_BAND) fall back to the standing constant root_z_lift.
+    const SOLE_BAND: f32 = 6.0;
+    let sole_lifts: Vec<f32> = if !mdl.root_canon {
+        Vec::new()
+    } else {
+        let mut rest_hl: Vec<Matrix3x4> = Vec::with_capacity(mdl.bones.len());
+        for bone in &mdl.bones {
+            let local = bone_local_matrix(&bone.value);
+            rest_hl.push(if bone.parent < 0 {
+                local
+            } else {
+                concat_transforms(&rest_hl[bone.parent as usize], &local)
+            });
+        }
+        let mut raw: Vec<(usize, [f32; 3])> = Vec::new();
+        for bp in &mdl.bodyparts {
+            for model in &bp.models {
+                for (v, &bone) in model.verts.iter().zip(&model.vertinfo) {
+                    raw.push((
+                        bone as usize,
+                        transform_point(&invert_rigid(&rest_hl[bone as usize]), *v),
+                    ));
+                }
+            }
+        }
+        let n = if seq.looping { loop_frames } else { numframes } as usize;
+        let mut sole: Vec<f32> = Vec::with_capacity(n);
+        for f in 0..n {
+            let mut locals: Vec<Matrix3x4> = Vec::with_capacity(mdl.bones.len());
+            for (i, bone) in mdl.bones.iter().enumerate() {
+                let local = bone_local_matrix(&sample_bone_value(data, seq, bone, i, f as u32));
+                locals.push(if bone.parent < 0 {
+                    local
+                } else {
+                    concat_transforms(&locals[bone.parent as usize], &local)
+                });
+            }
+            let lo = raw
+                .iter()
+                .map(|(b, p)| transform_point(&locals[*b], *p)[2])
+                .fold(f32::INFINITY, f32::min);
+            sole.push(lo);
+        }
+        let hi = sole.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lo = sole.iter().copied().fold(f32::INFINITY, f32::min);
+        if hi - lo <= SOLE_BAND {
+            sole.iter().map(|s| -s).collect()
+        } else {
+            vec![mdl.root_z_lift; n]
+        }
+    };
+    let root_lift = |b: usize, f: u32| -> f32 {
+        if b == 0 && !sole_lifts.is_empty() {
+            sole_lifts[(f as usize).min(sole_lifts.len() - 1)]
+        } else {
+            0.0
+        }
+    };
+    let track_count = mdl.bones.len() as u32;
+    let mut keys: Vec<f32> = Vec::new();
+    let push_key = |keys: &mut Vec<f32>, track: usize, time: f32, t: [f32; 3], q: [f32; 4]| {
+        keys.reserve(12);
+        keys.push(f32::from_bits(track as u32));
+        keys.push(time);
+        keys.extend_from_slice(&t);
+        keys.extend_from_slice(&q);
+        keys.extend_from_slice(&[1.0, 1.0, 1.0]);
+    };
+    for (b, bone) in mdl.bones.iter().enumerate() {
+        // Is any channel of this bone animated in the sequence?
+        let mut animated = [false; 6];
+        for (ch, a) in animated.iter_mut().enumerate() {
+            let base = seq.animindex + b * 12;
+            *a = data
+                .get(base + ch * 2..base + ch * 2 + 2)
+                .map(|s| u16::from_le_bytes(s.try_into().unwrap()) != 0)
+                .unwrap_or(false);
+        }
+        let sample = |frame: u32| -> [f32; 6] {
+            let mut out = bone.value;
+            for ch in 0..6 {
+                if !animated[ch] {
+                    continue;
+                }
+                if let Ok(Some(raw)) = sample_channel(data, seq.animindex, b, ch, frame) {
+                    out[ch] = bone.value[ch] + raw * bone.scale[ch];
+                }
+            }
+            out
+        };
+        // player_frame: the player-model frame F = Rz(+90°) + lift enters
+        // through the root LOCAL (the root of the pose chain ⇒ pose_j = F ∘ W_j
+        // for all bones): rotation on the left, translation via [-y, x, z],
+        // z lift — measured from the pose sole (sole_lifts, above). Rest/
+        // inverse-bind/mesh stay as authored, so the palette =
+        // F ∘ (Xash skinner on the raw vertices) 1:1.
+        let canon_root = mdl.root_canon && b == 0;
+        let push_pose = |keys: &mut Vec<f32>, track: usize, time: f32, v: [f32; 6]| {
+            let (t, q) = if canon_root {
+                (
+                    [-v[1], v[0], v[2]],
+                    quat_mul(RZ90_QUAT, angle_quaternion([v[3], v[4], v[5]])),
+                )
+            } else {
+                ([v[0], v[1], v[2]], angle_quaternion([v[3], v[4], v[5]]))
+            };
+            push_key(keys, track, time, t, q);
+        };
+        if !animated.iter().any(|&a| a) {
+            // Bone not animated: one rest-pose key at t = 0 (a one-key track
+            // is a constant).
+            push_pose(&mut keys, b, 0.0, bone.value);
+            continue;
+        }
+        if seq.looping {
+            // Authored frames 0..loop_frames, then a wrap key with pose 0 at
+            // t = duration: the engine wraps the clock without interpolating
+            // across the boundary, so the last segment must reach pose 0.
+            for f in 0..loop_frames {
+                let mut v = sample(f);
+                v[2] += root_lift(b, f);
+                push_pose(&mut keys, b, f as f32 / fps, v);
+            }
+            let mut v = sample(0);
+            v[2] += root_lift(b, 0);
+            push_pose(&mut keys, b, duration, v);
+            continue;
+        }
+        for f in 0..numframes {
+            let mut v = sample(f);
+            v[2] += root_lift(b, f);
+            push_pose(&mut keys, b, f as f32 / fps, v);
+        }
+    }
+    Some((duration, track_count, keys))
+}
+
+// --- skinned visual of one model --------------------------------------------
+
+/// Resources of one model (path): skeleton, inverse-bind palette, clips
+/// (per sequence, with a looping flag), the skinned visual (ONE per model:
+/// all bodygroups in one mesh) and the parsed .mdl (for lazy visual build).
+/// Shared by all entities of the model; freed when the refcount drops to 0.
+struct ModelAnim {
+    skeleton: u32,
+    bind: u32,
+    joints: usize,
+    /// (clip handle, looping) per sequence index 1:1 — every sequence of the
+    /// file (non-built clips = 0, error in the log).
+    clips: Vec<(u32, bool)>,
+    /// Parsed .mdl (bones/sequences/submodels) for the lazy variants.
+    mdl: MdlAnim,
+    /// Look-driver bones (head, neck): "Bip01 Head" + its parent.
+    /// `None` — no head (not a biped). Bone order = skeleton joints.
+    head_neck: Option<(u32, u32)>,
+    /// "Upper body" mask (subtree of "Bip01 Spine": spine chain, arms, neck,
+    /// head) for the aim overlay of layers. `None` — no spine (not a biped).
+    upper_mask: Option<[u64; 4]>,
+    /// Model visual (ONE per model: all bodygroups in one mesh, groups as
+    /// index ranges, masks per (body, skin)). `None` = not built yet; empty
+    /// tables = poisoned (build failed).
+    visual: Option<StudioVisual>,
+    refs: usize,
+}
+
+/// Model cache key: path + rig-normalization flag. The bake changes the
+/// skeleton/clips/meshes — flag variants do not share resources.
+type ModelKey = (String, bool);
+
+/// Skinned visual of one replicated entity.
+struct AnimEntry {
+    /// Model key (path + player_frame) — mesh/groups/skeleton are per
+    /// normalization variant; a (body, skin, fp_hide) change is one mask.
+    key: ModelKey,
+    /// This entity's bone palette (one for all groups).
+    bone_buffer: u32,
+    /// Selected variant — compared per frame, a change = one mask.
+    body: u32,
+    skin: u32,
+    /// Mask without the `hands`/`head` bodyparts (LocalPlayer, first person).
+    fp_hide: bool,
+    /// Last written `StudioAnim.sequence` value.
+    last_sequence: Option<u32>,
+}
+
+/// Skinned-path cache; owned by the caller.
+pub struct AnimState {
+    models: HashMap<ModelKey, ModelAnim>,
+    entries: HashMap<EntityId, AnimEntry>,
+    /// Models already warned about an out-of-range sequence.
+    warned_sequence: HashSet<String>,
+}
+
+impl Default for AnimState {
+    fn default() -> Self {
+        Self {
+            models: HashMap::new(),
+            entries: HashMap::new(),
+            warned_sequence: HashSet::new(),
+        }
+    }
+}
+
+/// Free the engine resources of a model (clips, skeleton, inverse-bind
+/// palette). Meshes are not pinned: entity components reference their handle
+/// (engine mesh-adopt), the registry cleans up itself.
+fn free_model(api: &EngineApi, model: ModelAnim) {
+    for (clip, _) in model.clips {
+        if clip != 0 {
+            api.anim.animation_free(clip);
+        }
+    }
+    if model.skeleton != 0 {
+        api.anim.skeleton_free(model.skeleton);
+    }
+    if model.bind != 0 {
+        api.anim.bind_free(model.bind);
+    }
+}
+
+/// Remove an entity's visual: bone buffer and model refcount (`models` — the
+/// record owner's model cache). There are no children — the visual hangs on
+/// the entity itself and dies with it.
+fn destroy_entry(api: &EngineApi, models: &mut HashMap<ModelKey, ModelAnim>, entry: AnimEntry) {
+    if entry.bone_buffer != 0 {
+        api.bone_buffer.free(entry.bone_buffer);
+    }
+    if let Some(model) = models.get_mut(&entry.key) {
+        model.refs = model.refs.saturating_sub(1);
+        if model.refs == 0 {
+            let model = models.remove(&entry.key).unwrap();
+            free_model(api, model);
+        }
+    }
+}
+
+impl AnimState {
+    /// Number of built models in the cache — signals the loading screen that
+    /// this frame's studio pass loaded nothing new (the "MODELS" marker).
+    pub fn models_loaded(&self) -> usize {
+        self.models.len()
+    }
+
+    /// `true` when no entity has a skinned visual yet.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Does the entity have a skinned visual (bone buffer). The transform
+    /// observer uses this to decide whether to re-sample aux without touching
+    /// the mesh/groups/clip.
+    pub fn has_entry(&self, e: EntityId) -> bool {
+        self.entries.contains_key(&e)
+    }
+
+    /// Look-driver bones (head, neck) of the entity's skinned model: "Bip01
+    /// Head" + parent "Bip01 Neck". No entry/bones — `None` (a prop without a
+    /// head gets no look pose).
+    pub fn look_bones(&self, e: EntityId) -> Option<(u32, u32)> {
+        let key = &self.entries.get(&e)?.key;
+        self.models.get(key)?.head_neck
+    }
+
+    /// This entity's per-sequence (clip handle, looping) table, or `None` when
+    /// it has no skinned entry.
+    pub fn clips(&self, e: EntityId) -> Option<&[(u32, bool)]> {
+        let key = &self.entries.get(&e)?.key;
+        self.models.get(key).map(|m| m.clips.as_slice())
+    }
+
+    /// This entity's parsed sequence table, or `None` when it has no skinned
+    /// entry.
+    pub fn sequences(&self, e: EntityId) -> Option<&[MdlSeq]> {
+        let key = &self.entries.get(&e)?.key;
+        self.models.get(key).map(|m| m.mdl.sequences.as_slice())
+    }
+
+    /// This entity's "upper body" mask (spine subtree), or `None` when the
+    /// model has no spine (not a biped) or the entity has no skinned entry.
+    pub fn upper_mask(&self, e: EntityId) -> Option<[u64; 4]> {
+        let key = &self.entries.get(&e)?.key;
+        self.models.get(key)?.upper_mask
+    }
+
+    /// Full reset (scene flush / reconnect / epoch bump): the client entities
+    /// are already destroyed by the engine, only buffers and resources remain
+    /// to be freed.
+    pub fn on_scene_reset_inner(&mut self, api: &EngineApi) {
+        for (_, entry) in self.entries.drain() {
+            if entry.bone_buffer != 0 {
+                api.bone_buffer.free(entry.bone_buffer);
+            }
+        }
+        for (_, model) in self.models.drain() {
+            free_model(api, model);
+        }
+        self.warned_sequence.clear();
+    }
+
+    /// Stream-out/destroy: the client SDK has no OnRemove observer, so entries
+    /// of entities the engine destroyed are swept by liveness — the bone buffer
+    /// is freed and the model refcount dropped (0 refs frees the model's
+    /// clips/skeleton/meshes too).
+    pub fn prune(&mut self, api: &EngineApi) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let w = &api.client_world;
+        let gone: Vec<EntityId> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|&e| !w.is_alive(e))
+            .collect();
+        for e in gone {
+            if let Some(entry) = self.entries.remove(&e) {
+                destroy_entry(api, &mut self.models, entry);
+            }
+        }
+    }
+
+    /// The entity no longer needs a skinned visual (StudioAnim disappeared,
+    /// the skinned build failed) — remove the bone buffer, return the
+    /// refcount. No entry — does nothing.
+    pub fn drop_entry(&mut self, api: &EngineApi, e: EntityId) {
+        if let Some(entry) = self.entries.remove(&e) {
+            destroy_entry(api, &mut self.models, entry);
+        }
+    }
+}
+
+/// Skinned visual for entity `e` (StudioModel { path, body, skin,
+/// player_frame } + StudioAnim; `fp_hide` — the mask without `hands`/`head`
+/// for LocalPlayer). Idempotent: resources are built once; a model/
+/// normalization-flag change rebuilds, a (body, skin, fp_hide) change is one
+/// mask on the same mesh/groups (the engine's mask-only fast path). `false` —
+/// the model could not be prepared (the caller stays on the static path).
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_entity(
+    api: &EngineApi,
+    anim: &mut AnimState,
+    light: &mut StudioLight,
+    tex_uploaded: &mut HashSet<String>,
+    e: EntityId,
+    path: &str,
+    body: u32,
+    skin: u32,
+    fp_hide: bool,
+    player_frame: bool,
+) -> bool {
+    let w = &api.client_world;
+    let mm_id = MultiMesh3D::index();
+    let (skinned_mesh_id, anim_player_id, mesh_aux_id) = (
+        SkinnedMesh3D::index(),
+        AnimationPlayer::index(),
+        MeshUniformAux::index(),
+    );
+    // Probe light at the entity position: packed aux for
+    // `MeshUniform.material_data.y` on the multimesh carrier rows.
+    let aux = match w.get::<TransformComponent>(e, TransformComponent::index()) {
+        Some(xf) => light.aux_at(e, xf.position.to_array()),
+        None => 0,
+    };
+    let key: ModelKey = (path.to_owned(), player_frame);
+    if let Some(entry) = anim.entries.get_mut(&e) {
+        if entry.key == key {
+            // Same model (and same normalization variant): a variant or FP
+            // mask change is one mask (mesh/groups the same, the bone palette
+            // lives on the entity and is not recreated).
+            if entry.body != body || entry.skin != skin || entry.fp_hide != fp_hide {
+                let Some(model) = anim.models.get_mut(&key) else {
+                    return false;
+                };
+                let Some(visual) = model.visual.as_mut() else {
+                    return false;
+                };
+                w.set(e, mm_id, visual.multimesh_value(0, body, skin, fp_hide));
+                entry.body = body;
+                entry.skin = skin;
+                entry.fp_hide = fp_hide;
+            }
+            return true;
+        }
+        // Model (or player_frame variant) changed — rebuild (different
+        // mesh/groups/skeleton).
+        if let Some(entry) = anim.entries.remove(&e) {
+            destroy_entry(api, &mut anim.models, entry);
+        }
+    }
+    let Some(model) = ensure_model(api, anim, path, player_frame) else {
+        return false;
+    };
+    // The model visual (ONE per model) is built lazily; empty tables =
+    // poisoned build — not rebuilt every frame.
+    if model.visual.is_none() {
+        match build_model_visual(api, tex_uploaded, path, &model.mdl, player_frame) {
+            Ok(visual) => {
+                model.visual = Some(visual);
+            }
+            Err(err) => {
+                log::error!("[gold-mdl] studio anim '{path}': skinned visual: {err}");
+                // Poison — do not rebuild every frame.
+                model.visual = Some(StudioVisual::poisoned());
+                return false;
+            }
+        }
+    }
+    // Copy the small data out of the model and leave the mut borrow of
+    // anim.models: it is needed again below (refs += 1).
+    let (joints, skeleton, bind, clip_handles) = {
+        let Some(visual) = model.visual.as_ref() else {
+            unreachable!("built above");
+        };
+        if visual.tables.is_empty() {
+            return false; // poisoned visual
+        }
+        (
+            model.joints as u32,
+            model.skeleton,
+            model.bind,
+            model.clips.iter().map(|&(c, _)| c).collect::<Vec<u32>>(),
+        )
+    };
+    let bone_buffer = api.bone_buffer.alloc(joints);
+    if bone_buffer == 0 {
+        log::error!("[gold-mdl] studio anim '{path}': bone buffer alloc failed");
+        return false;
+    }
+    let player = AnimationPlayer::new(skeleton, bind, &clip_handles);
+    {
+        let model = anim.models.get_mut(&key).expect("model cached above");
+        let Some(visual) = model.visual.as_mut() else {
+            unreachable!("built above");
+        };
+        // The visual is directly on the entity, there are no children:
+        // `SkinnedMesh3D` — the skinning marker with the bone palette (the
+        // engine animation tick writes it through `AnimationPlayer +
+        // SkinnedMesh3D` on the same entity; geometry is the `MultiMesh3D`
+        // itself), `AnimationPlayer`, the packed aux and the `MultiMesh3D`
+        // (mask of the selected (body, skin); for LocalPlayer — the variant
+        // without `hands`/`head`).
+        w.set(e, skinned_mesh_id, SkinnedMesh3D::new(bone_buffer));
+        w.set(e, anim_player_id, player);
+        if mesh_aux_id != 0 {
+            w.set(e, mesh_aux_id, MeshUniformAux { value: aux });
+        }
+        w.set(e, mm_id, visual.multimesh_value(0, body, skin, fp_hide));
+    }
+    let model = anim.models.get_mut(&key).expect("model cached above");
+    model.refs += 1;
+    anim.entries.insert(
+        e,
+        AnimEntry {
+            key,
+            bone_buffer,
+            body,
+            skin,
+            fp_hide,
+            last_sequence: None,
+        },
+    );
+    log::info!(
+        "[gold-mdl] studio anim '{path}' body={body} skin={skin} fp_hide={fp_hide} \
+         player_frame={player_frame}: skinned multimesh on entity {e:#x}, {joints} joints, \
+         {} clip(s), aux 0x{aux:08x}",
+        clip_handles.len()
+    );
+    true
+}
+
+/// Reaction to hot `StudioAnim.sequence` (u32) changes: index → clip
+/// (1:1, .mdl sequence index), loop mode from the STUDIO_LOOPING flag, clock
+/// restart. A sequence without a clip falls back through `fallback` (the
+/// caller's policy: e.g. prefer an "idle" clip, else the first built one),
+/// which receives the model's clip table and parsed sequences. The
+/// `AnimationPlayer` lives on the entity itself (the bone palette is there
+/// too — the engine tick reads the pair on the same entity).
+pub fn sync_sequences(
+    api: &EngineApi,
+    anim: &mut AnimState,
+    fallback: impl Fn(&[(u32, bool)], &[MdlSeq]) -> Option<(usize, u32, bool)>,
+) {
+    let w = &api.client_world;
+    let studio_anim_id = StudioAnim::index();
+    let anim_player_id = AnimationPlayer::index();
+    if anim.entries.is_empty() {
+        return;
+    }
+    // Snapshot the sequences before mutating (hot component).
+    let snapshot: Vec<(EntityId, u32)> = anim
+        .entries
+        .keys()
+        .copied()
+        .filter_map(|e| {
+            w.get::<StudioAnim>(e, studio_anim_id)
+                .map(|s| (e, s.sequence))
+        })
+        .collect();
+    for (e, sequence) in snapshot.iter().copied() {
+        let Some(entry) = anim.entries.get_mut(&e) else {
+            continue;
+        };
+        if entry.last_sequence == Some(sequence) {
+            continue;
+        }
+        let Some(model) = anim.models.get(&entry.key) else {
+            continue;
+        };
+        // Clip key: file sequence index → clip 1:1. A nonexistent, unbuilt or
+        // u8-overflowing sequence falls back (first "idle" by name, else the
+        // first built clip): a "standing" pose instead of an unset bind pose.
+        // last_sequence is remembered regardless — otherwise the fallback
+        // would overwrite the player clock every frame.
+        let idx_req = sequence as usize;
+        let playable = model.clips.len().min(u8::MAX as usize);
+        let chosen = match model.clips.get(idx_req) {
+            Some(&(clip, looping)) if clip != 0 && idx_req < playable => (idx_req, clip, looping),
+            _ => match fallback(&model.clips, &model.mdl.sequences) {
+                Some(fallback) => fallback,
+                // Neither the requested nor a fallback clip — keep the pose.
+                None => continue,
+            },
+        };
+        if chosen.0 != idx_req && anim.warned_sequence.insert(entry.key.0.clone()) {
+            log::warn!(
+                "[gold-mdl] studio anim '{}': sequence {sequence} not playable \
+                 ({} built, {} in file) — falling back to clip {}",
+                entry.key.0,
+                model.clips.iter().filter(|&&(c, _)| c != 0).count(),
+                model.mdl.sequences.len(),
+                chosen.0
+            );
+        }
+        let (idx, _clip, looping) = chosen;
+        entry.last_sequence = Some(sequence);
+        let loop_mode = if looping {
+            AnimLoopMode::Loop as u8
+        } else {
+            AnimLoopMode::Once as u8
+        };
+        if let Some(mut player) = w.get::<AnimationPlayer>(e, anim_player_id) {
+            if player.clip != idx as u8 {
+                // Short crossfade between sequences (idle↔walk, sit/stand):
+                // the engine brings the weight to 1 itself and clears the
+                // fields.
+                player.fade_from_clip = player.clip;
+                player.fade_from_time = player.time;
+                player.fade_duration = SEQ_FADE_SECONDS;
+                player.fade_weight = 0.0;
+            }
+            player.clip = idx as u8;
+            player.time = 0.0;
+            player.loop_mode = loop_mode;
+            player.playing = 1;
+            w.set(e, anim_player_id, player);
+        }
+        log::info!(
+            "[gold-mdl] studio anim '{}': sequence {sequence} → clip {idx} ({}), playing",
+            entry.key.0,
+            if looping { "loop" } else { "once" }
+        );
+    }
+}
+
+/// Model from the cache, built on first access. An error is cached as a
+/// "poisoned" record (skeleton = 0) so the file is not re-read every frame
+/// (the same trick as the static path's empty group list).
+fn ensure_model<'a>(
+    api: &EngineApi,
+    anim: &'a mut AnimState,
+    path: &str,
+    player_frame: bool,
+) -> Option<&'a mut ModelAnim> {
+    let key: ModelKey = (path.to_owned(), player_frame);
+    if !anim.models.contains_key(&key) {
+        match build_model(api, path, player_frame) {
+            Ok(model) => {
+                anim.models.insert(key.clone(), model);
+            }
+            Err(e) => {
+                log::error!("[gold-mdl] studio anim model '{path}': {e}");
+                anim.models.insert(
+                    key.clone(),
+                    ModelAnim {
+                        skeleton: 0,
+                        bind: 0,
+                        joints: 0,
+                        clips: Vec::new(),
+                        mdl: MdlAnim {
+                            bones: Vec::new(),
+                            sequences: Vec::new(),
+                            skins: Vec::new(),
+                            bodyparts: Vec::new(),
+                            tex_sizes: Vec::new(),
+                            root_z_lift: 0.0,
+                            root_canon: false,
+                        },
+                        head_neck: None,
+                        upper_mask: None,
+                        visual: None,
+                        refs: 0,
+                    },
+                );
+            }
+        }
+    }
+    let model = anim.models.get_mut(&key)?;
+    if model.skeleton == 0 {
+        return None;
+    }
+    Some(model)
+}
+
+/// player_frame: the legacy player-model frame (a pure function — tested on
+/// the real nikita.mdl). GoldSrc player models differ from normal studio
+/// models by FRAME, not rig: the model is authored with the origin at the
+/// hull center (waist; feet at −36.6) and +90° yaw against normal props.
+/// One rigid frame F = Rz(+90°), a z lift (bind z − seq 0 root z ≈ +36.64),
+/// applied UNIFORMLY through every product of the model: the root rest local
+/// (rest_local/rest_quat/world — source of the skeleton rest pose and the
+/// inverse-binds), the clip root keys ([`build_clip_keys`]) and the visual
+/// vertex bake ([`build_model_visual`]). `value` is not mutated: the file
+/// rest anchors the animation deltas.
+fn normalize_player_rig(mdl: &mut MdlAnim, bytes: &[u8]) {
+    if mdl.bones.is_empty() || mdl.bones[0].parent >= 0 {
+        return; // nothing to normalize (not a skeletal rig) — flag silently empty
+    }
+    let lift = mdl.bones[0].value[2]
+        - sample_channel(bytes, mdl.sequences[0].animindex, 0, 2, 0)
+            .ok()
+            .flatten()
+            .map(|raw| mdl.bones[0].value[2] + raw * mdl.bones[0].scale[2])
+            .unwrap_or(mdl.bones[0].value[2]);
+    // Canonicalize the root rest local: Rz(+90°) ∘ local. For the matrix it is
+    // a ROW swap (row0 ← −row1, row1 ← row0), translation via [-y, x, z]; the
+    // quaternion is the same left rotation. Both representations of the rest
+    // local must describe ONE pose: rest_quat travels into the skeleton rest
+    // pose, rest_local into the rest world (inverse-bind palette).
+    let root = &mut mdl.bones[0];
+    root.rest_quat = quat_mul(RZ90_QUAT, root.rest_quat);
+    let [x, y, z] = [
+        root.rest_local[0][3],
+        root.rest_local[1][3],
+        root.rest_local[2][3],
+    ];
+    let m = root.rest_local;
+    root.rest_local = [
+        [-m[1][0], -m[1][1], -m[1][2], -y],
+        [m[0][0], m[0][1], m[0][2], x],
+        [m[2][0], m[2][1], m[2][2], z],
+    ];
+    mdl.root_z_lift = lift;
+    mdl.root_canon = true;
+    // Rebuild the rest-world matrices (parse computed them before the
+    // mutation; MDL order = parents before children, validated by parse).
+    for i in 0..mdl.bones.len() {
+        mdl.bones[i].world = if mdl.bones[i].parent < 0 {
+            mdl.bones[i].rest_local
+        } else {
+            let parent = mdl.bones[i].parent as usize;
+            concat_transforms(&mdl.bones[parent].world, &mdl.bones[i].rest_local)
+        };
+    }
+}
+
+/// Hamilton quaternion product (x, y, z, w): `a ∘ b`.
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+/// Look-driver bones: "Bip01 Head" and its parent ("Bip01 Neck") by parsed
+/// names. No head/parent — `None` (no look pose on the model). Bone order =
+/// skeleton joints.
+fn head_neck_bones(bones: &[MdlBone]) -> Option<(u32, u32)> {
+    let head = bones.iter().position(|b| b.name == "Bip01 Head")?;
+    let parent = bones[head].parent;
+    (parent >= 0).then_some((head as u32, parent as u32))
+}
+
+/// First-person mask (legacy `FP_HIDE_HANDS_HEAD`): the `hands` and `head`
+/// bodyparts are disabled entirely, `body`/`legs` stay visible. Matched by
+/// name from the model file, case-insensitive.
+fn is_fp_hidden_part(name: &str) -> bool {
+    name.eq_ignore_ascii_case("hands") || name.eq_ignore_ascii_case("head")
+}
+
+/// Build the resources of one model: skeleton (parents + rest-pose SoA),
+/// inverse-bind palette, clips per sequence. The visual (ONE per model) is
+/// built lazily in [`build_model_visual`].
+fn build_model(api: &EngineApi, path: &str, player_frame: bool) -> Result<ModelAnim, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read: {e}"))?;
+    let label = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_owned());
+    let mut mdl = parse_mdl_anim(&bytes, &label)?;
+    let joints = mdl.bones.len();
+
+    // --- player_frame: the legacy player-model frame -----------------------
+    if player_frame {
+        normalize_player_rig(&mut mdl, &bytes);
+        log::info!(
+            "[gold-mdl] studio anim '{path}': player_frame root z-lift {:+.3}",
+            mdl.root_z_lift
+        );
+    }
+
+    // --- skeleton: parents (i16, MDL order = depth-first) + rest-pose SoA ---
+    let head_neck = head_neck_bones(&mdl.bones);
+    let upper_mask = upper_body_mask(&mdl.bones);
+    let parents: Vec<i16> = mdl.bones.iter().map(|b| b.parent).collect();
+    let elements = joints.div_ceil(4);
+    let mut rest_soa = vec![0.0f32; elements * 40];
+    for (i, bone) in mdl.bones.iter().enumerate() {
+        let (e, l) = (i / 4, i % 4);
+        // Rest from the file as authored (player_frame does not touch the
+        // rest: the player-model frame enters through the clips).
+        let q = bone.rest_quat;
+        // translation lanes 0..2, rotation lanes 3..6, scale lanes 7..9
+        rest_soa[e * 40 + l] = bone.rest_local[0][3];
+        rest_soa[e * 40 + 4 + l] = bone.rest_local[1][3];
+        rest_soa[e * 40 + 8 + l] = bone.rest_local[2][3];
+        rest_soa[e * 40 + 12 + l] = q[0];
+        rest_soa[e * 40 + 16 + l] = q[1];
+        rest_soa[e * 40 + 20 + l] = q[2];
+        rest_soa[e * 40 + 24 + l] = q[3];
+        rest_soa[e * 40 + 28 + l] = 1.0;
+        rest_soa[e * 40 + 32 + l] = 1.0;
+        rest_soa[e * 40 + 36 + l] = 1.0;
+    }
+    let skeleton = api.anim.skeleton_build(&parents, &rest_soa, None);
+    if skeleton == 0 {
+        return Err("skeleton_build failed (see engine log)".into());
+    }
+
+    // --- inverse-bind palette: inverse(world_rest(j)) in MDL order ---------
+    // (the bind-pose palette = identity: pose × IB = I, the raw vertices
+    // render in the rest pose before playback starts.)
+    let mut inverse_binds: Vec<Mat4> = Vec::with_capacity(joints);
+    for bone in &mdl.bones {
+        // Matrix3x4 (row-major, column-vector) → glam Mat4 (columns).
+        let m = Mat4::from_cols_array(&[
+            bone.world[0][0],
+            bone.world[1][0],
+            bone.world[2][0],
+            0.0,
+            bone.world[0][1],
+            bone.world[1][1],
+            bone.world[2][1],
+            0.0,
+            bone.world[0][2],
+            bone.world[1][2],
+            bone.world[2][2],
+            0.0,
+            bone.world[0][3],
+            bone.world[1][3],
+            bone.world[2][3],
+            1.0,
+        ]);
+        inverse_binds.push(m.inverse());
+    }
+    let bind = api.anim.bind_set(&inverse_binds);
+    if bind == 0 {
+        api.anim.skeleton_free(skeleton);
+        return Err("bind_set failed (see engine log)".into());
+    }
+
+    // --- clips for ALL sequences: clip index = sequence index 1:1,
+    // AnimationPlayer holds 255 (u8 index), models with a larger table are
+    // cut by parse ---------------------------------------------------------
+    let mut clips = Vec::with_capacity(mdl.sequences.len());
+    for (i, seq) in mdl.sequences.iter().enumerate() {
+        let built = build_clip_keys(&mdl, &bytes, i).and_then(|(duration, track_count, keys)| {
+            let handle = api.anim.animation_build(duration, track_count, &keys);
+            (handle != 0).then_some(handle)
+        });
+        match built {
+            Some(handle) => clips.push((handle, seq.looping)),
+            None => {
+                log::error!(
+                    "[gold-mdl] studio anim '{path}': clip for sequence {i} \
+                     ('{}') failed to build — sequence {i} will not play",
+                    seq.label
+                );
+                clips.push((0, seq.looping));
+            }
+        }
+    }
+    log::info!(
+        "[gold-mdl] studio anim '{path}': skeleton {skeleton:#x}, bind {bind:#x}, \
+         {} clip(s) of {} sequence(s), {joints} joints",
+        clips.iter().filter(|(c, _)| *c != 0).count(),
+        mdl.sequences.len(),
+    );
+    Ok(ModelAnim {
+        skeleton,
+        bind,
+        joints,
+        clips,
+        mdl,
+        head_neck,
+        upper_mask,
+        visual: None,
+        refs: 0,
+    })
+}
+
+/// Skinned visual of the model (ONE per model): all bodygroups of all
+/// bodyparts in one mesh (64-byte layout). Vertices/normals load AS AUTHORED
+/// (HL frame): the player_frame frame (Rz(+90°)+lift) is carried by the
+/// PALETTE through the clip root keys ([`build_clip_keys`]) — the geometry
+/// needs no bake, pose ∘ inverse-bind rotates the raw vertices itself. One
+/// group per (bodypart, variant, skin-family texture) as an index range; the
+/// group carries the bodypart FP flag — the LocalPlayer mask disables the
+/// `hands`/`head` groups (legacy `FP_HIDE_HANDS_HEAD`) with body/legs
+/// visible. Bounds — a conservative box of the whole model (rest-AABB center
+/// ± 2·diagonal, 1:1 with the old skinned path: the pose pushes vertices
+/// outside the rest-AABB, and the engine culling only sees these bounds).
+/// Masks per (body, skin) ± FP bodyparts are computed lazily in
+/// [`StudioVisual`]. RGBA textures are decoded by `gold_mdl_common::load`
+/// (the same path as the static render).
+fn build_model_visual(
+    api: &EngineApi,
+    tex_uploaded: &mut HashSet<String>,
+    path: &str,
+    mdl: &MdlAnim,
+    player_frame: bool,
+) -> Result<StudioVisual, String> {
+    if mdl.skins.is_empty() {
+        return Err("empty skin table".into());
+    }
+    // RGBA texture decode — the same gold_mdl_common path as the static path.
+    let static_data = gold_mdl_common::load(path)?;
+
+    // player_frame: the frame bake into the geometry ([-y, x, z]; the lift
+    // lives in the clip root keys) — consistent with the rest/clip
+    // canonicalization ([`normalize_player_rig`]).
+    let bake = |[x, y, z]: [f32; 3]| -> [f32; 3] {
+        if player_frame {
+            [-y, x, z]
+        } else {
+            [x, y, z]
+        }
+    };
+
+    // One buffer per model: all bodyparts × all variants back-to-back.
+    let mut vertex_bytes: Vec<u8> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut group_keys: Vec<(usize, u32, u32, bool)> = Vec::new();
+    let mut bodyparts_meta: Vec<(u32, u32)> = Vec::new();
+    let mut groups: Vec<MeshGroup> = Vec::new();
+    let mut fp_hidden_groups: usize = 0;
+    // Conservative box of the whole model (see the doc) — shared by all groups.
+    let mut mmin = [f32::INFINITY; 3];
+    let mut mmax = [f32::NEG_INFINITY; 3];
+    for (bi, bp) in mdl.bodyparts.iter().enumerate() {
+        // The placeholder keeps group_keys' bodypart index aligned (empty
+        // bodyparts carry no groups).
+        bodyparts_meta.push(if bp.nummodels == 0 {
+            (0, 0)
+        } else {
+            (bp.base, bp.nummodels)
+        });
+        if bp.nummodels == 0 {
+            continue;
+        }
+        // First person: the `hands`/`head` bodyparts are disabled entirely
+        // (legacy `FP_HIDE_HANDS_HEAD`), `body`/`legs` stay.
+        let fp_hide = is_fp_hidden_part(&bp.name);
+        for mi in 0..bp.nummodels as usize {
+            let Some(sub) = bp.models.get(mi) else {
+                continue;
+            };
+            for mesh in &sub.meshes {
+                // One part per mesh: the whole bodypart carries one FP flag.
+                let mut corners: Vec<usize> = Vec::new();
+                let mut tris: Vec<[u16; 3]> = Vec::new();
+                for tri in &mesh.tris {
+                    let mut local = [0u16; 3];
+                    for (k, &ci) in tri.iter().enumerate() {
+                        local[k] = match corners.iter().position(|&c| c == ci as usize) {
+                            Some(p) => p as u16,
+                            None => {
+                                corners.push(ci as usize);
+                                (corners.len() - 1) as u16
+                            }
+                        };
+                    }
+                    tris.push(local);
+                }
+                {
+                    let base_v = (vertex_bytes.len() / SKINNED_STRIDE) as u32;
+                    let first_index = indices.len() as u32;
+                    for &ci in &corners {
+                        let (vi, ni, s, t) = mesh.corners[ci];
+                        let p = bake(sub.verts[vi as usize]);
+                        let n = bake(sub.norms[ni as usize]);
+                        let joint = sub.vertinfo[vi as usize] as u32;
+                        vertex_bytes.extend_from_slice(&p[0].to_le_bytes());
+                        vertex_bytes.extend_from_slice(&p[1].to_le_bytes());
+                        vertex_bytes.extend_from_slice(&p[2].to_le_bytes());
+                        vertex_bytes.extend_from_slice(&n[0].to_le_bytes());
+                        vertex_bytes.extend_from_slice(&n[1].to_le_bytes());
+                        vertex_bytes.extend_from_slice(&n[2].to_le_bytes());
+                        let (tw, th) = mdl.tex_sizes.get(mesh.skinref).copied().unwrap_or((1, 1));
+                        let (tw, th) = (tw.max(1) as f32, th.max(1) as f32);
+                        vertex_bytes.extend_from_slice(&(s as f32 / tw).to_le_bytes());
+                        vertex_bytes.extend_from_slice(&(t as f32 / th).to_le_bytes());
+                        // JOINTS_0 = the vertex bone (vertinfo), weights (1,0,0,0).
+                        vertex_bytes.extend_from_slice(&joint.to_le_bytes());
+                        vertex_bytes.extend_from_slice(&0u32.to_le_bytes());
+                        vertex_bytes.extend_from_slice(&0u32.to_le_bytes());
+                        vertex_bytes.extend_from_slice(&0u32.to_le_bytes());
+                        vertex_bytes.extend_from_slice(&1.0f32.to_le_bytes());
+                        vertex_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+                        vertex_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+                        vertex_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+                        for k in 0..3 {
+                            mmin[k] = mmin[k].min(p[k]);
+                            mmax[k] = mmax[k].max(p[k]);
+                        }
+                    }
+                    for tri in &tris {
+                        // GoldSrc winding — CW-front; flip to CCW for the renderer.
+                        indices.extend_from_slice(&[
+                            base_v + tri[0] as u32,
+                            base_v + tri[2] as u32,
+                            base_v + tri[1] as u32,
+                        ]);
+                    }
+                    let index_count = (tris.len() * 3) as u32;
+                    for (family, row) in mdl.skins.iter().enumerate() {
+                        let skinref = mesh.skinref.min(row.len().saturating_sub(1));
+                        let tex_i = row[skinref] as usize;
+                        let tex_uri = format!("mdl://{path}#tex:{tex_i}");
+                        let Some(tex) = static_data.textures.get(tex_i) else {
+                            return Err(format!("part texture {tex_i} out of range"));
+                        };
+                        if tex_uploaded.insert(tex_uri.clone()) {
+                            if let Err(e) = api
+                                .textures
+                                .update_texture_fmt(&tex_uri, tex.width, tex.height, &tex.rgba, 0)
+                            {
+                                tex_uploaded.remove(&tex_uri);
+                                return Err(format!("texture '{tex_uri}': {e}"));
+                            }
+                        }
+                        // STUDIO_NF_ADDITIVE: full additive part, no opacity prop
+                        // needed.
+                        let shader = if tex.flags & STUDIO_NF_ADDITIVE != 0 {
+                            SKINNED_SHADER_ADDITIVE
+                        } else {
+                            SKINNED_SHADER
+                        };
+                        let props = format!(
+                            "[[\"_BaseMap\",\"{}\"]]",
+                            gold_common::json_escape(&tex_uri)
+                        );
+                        let mat = api.materials.create(shader, "", props.as_bytes());
+                        if mat == 0 {
+                            return Err(format!("material create failed for part {tex_i}"));
+                        }
+                        groups.push(MeshGroup {
+                            first_index,
+                            index_count,
+                            material: MaterialHandle(mat),
+                            // Shared conservative model box: bodyparts deform
+                            // with the pose, the per-part rest-AABB is not honest.
+                            bounds_min: [0.0; 3], // filled in below
+                            bounds_max: [0.0; 3],
+                        });
+                        group_keys.push((bi, mi as u32, family as u32, fp_hide));
+                        if fp_hide {
+                            fp_hidden_groups += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if groups.is_empty() {
+        return Err("no meshes".into());
+    }
+    let diag = (mmax[0] - mmin[0]).hypot((mmax[1] - mmin[1]).hypot(mmax[2] - mmin[2]));
+    let center = [
+        (mmin[0] + mmax[0]) * 0.5,
+        (mmin[1] + mmax[1]) * 0.5,
+        (mmin[2] + mmax[2]) * 0.5,
+    ];
+    let bounds_min = [
+        center[0] - 2.0 * diag,
+        center[1] - 2.0 * diag,
+        center[2] - 2.0 * diag,
+    ];
+    let bounds_max = [
+        center[0] + 2.0 * diag,
+        center[1] + 2.0 * diag,
+        center[2] + 2.0 * diag,
+    ];
+    for group in &mut groups {
+        group.bounds_min = bounds_min;
+        group.bounds_max = bounds_max;
+    }
+    // The mesh is uploaded last: a material/texture failure above leaves no
+    // dead GPU handles behind.
+    let mut m = Mesh::empty();
+    m.vertex_bytes = vertex_bytes;
+    m.vertex_size = SKINNED_STRIDE as u32;
+    m.indices = indices;
+    m.bounds_min = bounds_min;
+    m.bounds_max = bounds_max;
+    let mesh = api.mesh.create_from_mesh(&m);
+    if mesh == MeshHandle::INVALID {
+        return Err("mesh upload failed".into());
+    }
+    log::info!(
+        "[gold-mdl] studio anim '{path}': one skinned mesh ({} verts), {} group(s) \
+         ({} first-person-hidden) × {} skin families uploaded (conservative bounds ±{:.1})",
+        m.vertex_bytes.len() / SKINNED_STRIDE,
+        groups.len(),
+        fp_hidden_groups,
+        mdl.skins.len(),
+        2.0 * diag
+    );
+    Ok(StudioVisual {
+        mesh,
+        tables: vec![groups],
+        masks: HashMap::new(),
+        masks_fp_hidden: HashMap::new(),
+        group_keys,
+        bodyparts: bodyparts_meta,
+        families: mdl.skins.len(),
+    })
+}
+
+/// "Upper body" mask: the subtree of "Bip01 Spine" (spine chain, arms, neck,
+/// head) — what the aim overlay drives; the legs stay with the base clip.
+/// `None` — no spine (not a biped). Parents come before children in MDL
+/// order, so one pass suffices.
+fn upper_body_mask(bones: &[MdlBone]) -> Option<[u64; 4]> {
+    let spine = bones
+        .iter()
+        .position(|b| b.name.eq_ignore_ascii_case("Bip01 Spine"))?;
+    let mut mask = [0u64; 4];
+    for (i, bone) in bones.iter().enumerate() {
+        if i >= 256 {
+            break;
+        }
+        let parent = bone.parent;
+        let covered = i == spine
+            || (parent >= 0
+                && (parent as usize) < i
+                && (mask[parent as usize / 64] >> (parent as usize % 64)) & 1 == 1);
+        if covered {
+            mask[i / 64] |= 1u64 << (i % 64);
+        }
+    }
+    Some(mask)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gamedir root for tests needing real `.mdl` assets; `None` skips.
+    fn gamedir() -> Option<std::path::PathBuf> {
+        std::env::var_os("GOLD_GAMEDIR").map(std::path::PathBuf::from)
+    }
+
+    fn read_mdl(rel: &str) -> Option<Vec<u8>> {
+        let path = gamedir()?.join(rel);
+        std::fs::read(&path).ok()
+    }
+
+    /// Real nikita.mdl — the player model (player_frame is the subject of the
+    /// tests below; 40 bones, 77 sequences, pxstudiomdl output).
+    fn nikita_mdl() -> Option<(MdlAnim, Vec<u8>)> {
+        let bytes = read_mdl("models/player/nikita.mdl")?;
+        let mdl = parse_mdl_anim(&bytes, "nikita.mdl").expect("parse nikita.mdl");
+        Some((mdl, bytes))
+    }
+
+    /// player.mdl — the same rig family (40 bones, 77 sequences, the same
+    /// root rest/sequences) — a second model for ground-truth cross-checking.
+    fn player_mdl() -> Option<(MdlAnim, Vec<u8>)> {
+        let bytes = read_mdl("models/player/player.mdl")?;
+        let mdl = parse_mdl_anim(&bytes, "player.mdl").expect("parse player.mdl");
+        Some((mdl, bytes))
+    }
+
+    /// A real fan map prop: 8 bones, 7 sequences (pxstudiomdl, stride 176).
+    fn fan_mdl() -> Option<(MdlAnim, Vec<u8>)> {
+        let bytes = read_mdl("models/standfan.mdl")?;
+        let mdl = parse_mdl_anim(&bytes, "standfan.mdl").expect("parse standfan.mdl");
+        Some((mdl, bytes))
+    }
+
+    /// player_frame measures the legacy player-model frame (lift) and enables
+    /// canonicalization of the clip root keys, WITHOUT touching the model:
+    /// rest (rest_local/rest_quat/world), inverse-bind and vertices stay
+    /// exactly as in the file. The seq 0 clip keys are canonicalized:
+    /// Rz(+90°) ∘ rotation, translation [-y, x, z], z lifted by `lift`. The
+    /// values are taken from the file independently (python structs).
+    #[test]
+    fn player_rig_player_frame_normalizes_both_conventions() {
+        let Some((mut mdl, bytes)) = nikita_mdl() else {
+            return;
+        };
+        assert_eq!(mdl.bones.len(), 40);
+        assert_eq!(mdl.sequences.len(), 77);
+        assert!(
+            (mdl.bones[0].value[2] - 39.5261).abs() < 0.01,
+            "bind root z"
+        );
+        assert!(
+            (mdl.bones[0].value[5] - (-std::f32::consts::FRAC_PI_2)).abs() < 0.01,
+            "bind root yaw"
+        );
+        normalize_player_rig(&mut mdl, &bytes);
+        assert!(mdl.root_canon, "normalization flag");
+        // The model is NOT touched: the file rest is in place (animation-delta anchor).
+        assert!((mdl.bones[0].value[0] - 0.2338).abs() < 0.01);
+        assert!((mdl.bones[0].value[1] - 0.3682).abs() < 0.01);
+        // The rest local is canonicalized: yaw 0 (quaternion ≈ identity),
+        // translation rotated ([-y, x, z]), z the same.
+        let q = mdl.bones[0].rest_quat;
+        assert!((q[3] - 1.0).abs() < 1e-3, "rest qw {:?}", q[3]);
+        assert!((mdl.bones[0].rest_local[0][3] - (-0.3682)).abs() < 0.01);
+        assert!((mdl.bones[0].rest_local[1][3] - 0.2338).abs() < 0.01);
+        assert!((mdl.bones[0].rest_local[2][3] - 39.5261).abs() < 0.01);
+        // The PREVIOUS BUG was here: rest_local was rewritten with an xy
+        // transpose inside each row (= Rz180 at the root) while rest_quat =
+        // Rz90∘q — the skeleton rest pose and the inverse-bind palette
+        // diverged. Pin: both representations of the rest LOCAL (rotation)
+        // match for EVERY bone.
+        for (i, bone) in mdl.bones.iter().enumerate() {
+            let from_quat = quaternion_matrix(bone.rest_quat);
+            let diff = (0..3)
+                .flat_map(|r| (0..3).map(move |c| (from_quat[r][c] - bone.rest_local[r][c]).abs()))
+                .fold(0.0_f32, f32::max);
+            assert!(diff < 1e-4, "bone {i}: rest_quat vs rest_local {diff}");
+        }
+        // lift = bind z − seq0 z ≈ +36.64.
+        assert!(
+            (mdl.root_z_lift - 36.6417).abs() < 0.01,
+            "lift {:?}",
+            mdl.root_z_lift
+        );
+        // Clip keys of seq 0 (push: [track, time, t3, q4, scale3]): the root
+        // of frame 0 is z at the bind height (lift applied), rotation
+        // Rz(+90°) (qw ≈ cos 45°), translation rotated: t = [-y, x, z] from
+        // the file (−0.3677, 0.2353, 2.884).
+        let (duration, _, keys) = build_clip_keys(&mdl, &bytes, 0).expect("seq0 keys");
+        assert!(duration > 0.0);
+        assert_eq!(keys[0], f32::from_bits(0), "first key — bone 0");
+        assert!(
+            (keys[2] - (-0.2353)).abs() < 0.01,
+            "clip root tx {}",
+            keys[2]
+        );
+        assert!(
+            (keys[3] - (-0.3677)).abs() < 0.01,
+            "clip root ty {}",
+            keys[3]
+        );
+        // Sole calibration: root z = root local (2.884) + measured lift
+        // (−min z of the frame sole, 36.051) ⇒ the mesh bottom sits exactly
+        // on the origin.
+        assert!((keys[4] - 38.9355).abs() < 0.02, "clip root z {}", keys[4]);
+        assert!(
+            (keys[8] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-2,
+            "clip root qw (Rz90)"
+        );
+        // Clips build for ALL 77 sequences (light smoke over key building).
+        for i in 0..mdl.sequences.len() {
+            assert!(
+                build_clip_keys(&mdl, &bytes, i).is_some(),
+                "seq {i} ('{}') keys",
+                mdl.sequences[i].label
+            );
+        }
+    }
+
+    /// Look-driver bones on the real nikita.mdl: "Bip01 Head" = 33, parent
+    /// "Bip01 Neck" = 6 (bone order = skeleton joints).
+    #[test]
+    fn player_look_bones_are_head_and_neck() {
+        let Some((mdl, _)) = nikita_mdl() else {
+            return;
+        };
+        assert_eq!(head_neck_bones(&mdl.bones), Some((33, 6)));
+    }
+
+    /// linearmovement.x of the locomotion sequences = path per cycle (taken
+    /// from the file independently); idle stands in place. Base of the
+    /// distance drive.
+    #[test]
+    fn gait_strides_come_from_linearmovement() {
+        let Some((mdl, _)) = nikita_mdl() else {
+            return;
+        };
+        let find = |label: &str| {
+            mdl.sequences
+                .iter()
+                .find(|s| s.label.eq_ignore_ascii_case(label))
+                .unwrap_or_else(|| panic!("no '{label}'"))
+        };
+        assert!((find("run").stride - 189.86).abs() < 0.05, "run stride");
+        assert!((find("walk").stride - 56.50).abs() < 0.05, "walk stride");
+        assert!((find("crawl").stride - 100.02).abs() < 0.05, "crawl stride");
+        assert_eq!(find("idle").stride, 0.0, "idle: cycle in place");
+    }
+
+    /// "Upper body" mask: the subtree of "Bip01 Spine" (spine chain, arms,
+    /// neck, head) without the pelvis and legs — locomotion stays with the
+    /// base clip.
+    #[test]
+    fn upper_body_mask_covers_spine_to_head_not_legs() {
+        let Some((mdl, _)) = nikita_mdl() else {
+            return;
+        };
+        let mask = upper_body_mask(&mdl.bones).expect("spine mask");
+        let has = |i: usize| (mask[i / 64] >> (i % 64)) & 1 == 1;
+        assert!(has(2), "Bip01 Spine");
+        assert!(has(5), "Bip01 Spine3");
+        assert!(has(6), "Bip01 Neck");
+        assert!(has(33), "Bip01 Head");
+        assert!(has(20), "Bip01 L Hand (weapon in hand — an arm bone)");
+        assert!(has(11), "Bip01 R Hand");
+        assert!(!has(1), "Bip01 Pelvis — not upper body");
+        assert!(!has(12), "Bip01 L Leg");
+        assert!(!has(17), "Bip01 R Foot");
+        assert!(has(3) && has(4), "spine1/spine2");
+    }
+
+    /// First-person mask (legacy `FP_HIDE_HANDS_HEAD`): nikita.mdl carries
+    /// the body/legs/hands/head bodyparts — FP disables `hands`/`head`,
+    /// `body` and `legs` stay visible.
+    #[test]
+    fn player_fp_mask_hides_hands_and_head_bodyparts() {
+        let Some((mdl, _)) = nikita_mdl() else {
+            return;
+        };
+        let names: Vec<&str> = mdl.bodyparts.iter().map(|bp| bp.name.as_str()).collect();
+        assert_eq!(names, ["body", "legs", "hands", "head"]);
+        let hidden: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| is_fp_hidden_part(n))
+            .collect();
+        assert_eq!(hidden, ["hands", "head"]);
+        assert!(is_fp_hidden_part("HEAD"), "case-insensitive");
+        assert!(!is_fp_hidden_part("body") && !is_fp_hidden_part("legs"));
+    }
+
+    /// Real fan map prop: 8 bones, 7 sequences (pxstudiomdl, stride 176). The
+    /// test validates the raw .mdl parse and the animvalue span decode against
+    /// values taken from the file independently (python structs) — a binary
+    /// format where off-by-one errors are invisible on review.
+    #[test]
+    fn bones_and_sequences_decode() {
+        let Some((mdl, _)) = fan_mdl() else {
+            return;
+        };
+        assert_eq!(mdl.bones.len(), 8);
+        let parents: Vec<i16> = mdl.bones.iter().map(|b| b.parent).collect();
+        assert_eq!(parents, [-1, 0, 1, 1, 1, 0, 0, 0]);
+        // Root 'fan' stands at z = 29.8125 (rest translation).
+        assert!((mdl.bones[0].value[2] - 29.8125).abs() < 1e-4);
+        // The blades — bone 2, rest offset along y.
+        assert!((mdl.bones[2].value[1] - (-10.9494)).abs() < 1e-3);
+
+        assert_eq!(mdl.sequences.len(), 7);
+        let labels: Vec<&str> = mdl.sequences.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "idle",
+                "low",
+                "med",
+                "hi",
+                "swing low",
+                "swing med",
+                "swing hi"
+            ]
+        );
+        // idle — Once, the rest looping (flag bit 0).
+        let looping: Vec<bool> = mdl.sequences.iter().map(|s| s.looping).collect();
+        assert_eq!(looping, [false, true, true, true, true, true, true]);
+        let fps: Vec<f32> = mdl.sequences.iter().map(|s| s.fps).collect();
+        assert_eq!(fps, [30.0, 20.0, 20.0, 22.0, 20.0, 20.0, 22.0]);
+        let frames: Vec<u32> = mdl.sequences.iter().map(|s| s.numframes).collect();
+        assert_eq!(frames, [1, 107, 107, 107, 101, 107, 107]);
+    }
+
+    #[test]
+    fn clip_keys_match_ground_truth() {
+        let Some((mdl, bytes)) = fan_mdl() else {
+            return;
+        };
+        // Root yaw in all sequences: raw 32767 × scale[5] ≈ +90°.
+        for (i, seq) in mdl.sequences.iter().enumerate() {
+            let raw = sample_channel(&bytes, seq.animindex, 0, 5, 0)
+                .expect("root yaw channel")
+                .expect("animated");
+            let yaw = mdl.bones[0].value[5] + raw * mdl.bones[0].scale[5];
+            assert!(
+                (yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-3,
+                "seq {i}: root yaw {yaw} != +90°"
+            );
+        }
+        // idle: duration = 1 frame / 30 fps.
+        let (duration, track_count, keys) = build_clip_keys(&mdl, &bytes, 0).unwrap();
+        assert!((duration - 1.0 / 30.0).abs() < 1e-5);
+        assert_eq!(track_count, 8);
+        assert_eq!(keys.len(), 8 * 12, "1 frame: one key per bone");
+
+        // 'low': the b_low button (bone 5) goes down along y — the span value
+        // 65447 as a SIGNED i16 (-89) × scale ≈ -0.348 from rest 1.1006.
+        let raw = sample_channel(&bytes, mdl.sequences[1].animindex, 5, 1, 0)
+            .expect("button channel")
+            .expect("animated");
+        assert_eq!(raw as i32, -89);
+        let y = mdl.bones[5].value[1] + raw * mdl.bones[5].scale[1];
+        assert!((y - 0.7528).abs() < 1e-3, "b_low y {y}");
+
+        // Looping 'low' (GoldSrc): the authored frame 107 duplicates frame 0,
+        // the cycle runs over 106 frames; the last key of bone 0 is the wrap
+        // at t = duration with the frame-0 pose (106 frames + 1 wrap).
+        let (duration, _, keys) = build_clip_keys(&mdl, &bytes, 1).unwrap();
+        assert!((duration - 106.0 / 20.0).abs() < 1e-4);
+        let keys_per_bone = 107 * 12; // bone 0 is animated (yaw): 107 keys
+        let root_keys = &keys[..12];
+        let wrap = &keys[keys_per_bone - 12..keys_per_bone];
+        assert!(
+            (wrap[1] - duration).abs() < 1e-5,
+            "wrap key at t = duration"
+        );
+        // The wrap pose = frame-0 pose (t/q/scale, except time).
+        assert_eq!(&wrap[2..12], &root_keys[2..12], "wrap pose == frame0 pose");
+        // The second-to-last key — frame 105 (the second-to-last authored).
+        let pre_wrap = &keys[keys_per_bone - 24..keys_per_bone - 12];
+        assert!((pre_wrap[1] - 105.0 / 20.0).abs() < 1e-5);
+    }
+
+    // --- ground truth: a port of the legacy Xash client-studio math ---------
+
+    /// HL rest-world matrices from the file values — 1:1 with parse_mdl_anim
+    /// BEFORE normalization (values are not mutated, valid after too).
+    fn hl_rest_worlds(mdl: &MdlAnim) -> Vec<Matrix3x4> {
+        let mut out = Vec::with_capacity(mdl.bones.len());
+        for bone in &mdl.bones {
+            let local = bone_local_matrix(&bone.value);
+            out.push(if bone.parent < 0 {
+                local
+            } else {
+                concat_transforms(&out[bone.parent as usize], &local)
+            });
+        }
+        out
+    }
+
+    /// Maximum element-wise absolute matrix difference.
+    fn matrix_diff(a: &Matrix3x4, b: &Matrix3x4) -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .flat_map(|(ra, rb)| ra.iter().zip(rb.iter()))
+            .fold(0.0_f32, |m, (x, y)| m.max((x - y).abs()))
+    }
+
+    /// A verbatim port of HLSDK `AngleQuaternion` (ValveSoftware/halflife,
+    /// utils/common/mathlib.c) — an INDEPENDENT reference for
+    /// `angle_quaternion`: a sign regression in the working conversion breaks
+    /// this test.
+    fn hlsdk_angle_quaternion(angles: [f32; 3]) -> [f32; 4] {
+        let angle = |a: f32| a * 0.5;
+        let sy = angle(angles[2]).sin();
+        let cy = angle(angles[2]).cos();
+        let sp = angle(angles[1]).sin();
+        let cp = angle(angles[1]).cos();
+        let sr = angle(angles[0]).sin();
+        let cr = angle(angles[0]).cos();
+        [
+            sr * cp * cy - cr * sp * sy, // X
+            cr * sp * cy + sr * cp * sy, // Y
+            cr * cp * sy - sr * sp * cy, // Z
+            cr * cp * cy + sr * sp * sy, // W
+        ]
+    }
+
+    /// A port of legacy `Studio_CalcBoneQuaternion`/`StudioCalcBonePosition` +
+    /// the `R_StudioSetUpBones` composition (s = 0, whole frame): HL locals.
+    /// Quaternions via [`hlsdk_angle_quaternion`] (the exact GoldSrc
+    /// conversion). The motion types of these models are STUDIO_LX only, and
+    /// legacy deliberately mutes its addition (`s = 0.0 * …`), so there are no
+    /// motionbone corrections here — 1:1 with the legacy render.
+    fn xash_bone_locals(mdl: &MdlAnim, bytes: &[u8], seq: usize, frame: u32) -> Vec<Matrix3x4> {
+        mdl.bones
+            .iter()
+            .enumerate()
+            .map(|(i, bone)| {
+                let mut v = bone.value;
+                for ch in 0..6 {
+                    if let Ok(Some(raw)) =
+                        sample_channel(bytes, mdl.sequences[seq].animindex, i, ch, frame)
+                    {
+                        v[ch] = bone.value[ch] + raw * bone.scale[ch];
+                    }
+                }
+                let mut local = quaternion_matrix(hlsdk_angle_quaternion([v[3], v[4], v[5]]));
+                local[0][3] = v[0];
+                local[1][3] = v[1];
+                local[2][3] = v[2];
+                local
+            })
+            .collect()
+    }
+
+    /// The canonical pose (render space): Rz(+90°) ∘ HL world, root z lift.
+    /// Exactly what the skinned pipeline must produce on the raw file
+    /// vertices (root canonicalization = row0 ← −row1, row1 ← row0).
+    fn canon_truth(mdl: &MdlAnim, locals: &[Matrix3x4], lift: f32) -> Vec<Matrix3x4> {
+        let mut truth = Vec::with_capacity(locals.len());
+        for (i, local) in locals.iter().enumerate() {
+            let posed = if mdl.bones[i].parent < 0 {
+                let [x, y, z] = [local[0][3], local[1][3], local[2][3]];
+                [
+                    [-local[1][0], -local[1][1], -local[1][2], -y],
+                    [local[0][0], local[0][1], local[0][2], x],
+                    [local[2][0], local[2][1], local[2][2], z + lift],
+                ]
+            } else {
+                concat_transforms(&truth[mdl.bones[i].parent as usize], local)
+            };
+            truth.push(posed);
+        }
+        truth
+    }
+
+    /// Cross-check with the legacy math on real player models: the pipeline
+    /// palette (clip pose with the frame F at the root ∘ inverse-bind, on the
+    /// baked mesh vertices) must match the canonicalized
+    /// R_StudioSetUpBones for EVERY bone and EVERY vertex on several
+    /// idle/walk/run frames. Acceptance of the "shifted bones" fix: one rigid
+    /// frame F = Rz(+90°)+lift carried consistently through rest, clips and bake.
+    #[test]
+    fn player_rig_matches_xash_setup_bones() {
+        // (sequence by name, frames): standing look_idle / idle / run2 /
+        // walk2handed / run + crouch family crouch_idle / crawl /
+        // crouch_aim_onehanded — the tables are the same for both models.
+        // Looping clips play frames 0..numframes−2 (the authored last frame is
+        // a duplicate of frame 0, the engine does not render it; the clip wrap
+        // is pose 0), so the 31-frame crouch cases are checked at 0/15/29.
+        let cases: [(&str, [u32; 3]); 8] = [
+            ("look_idle", [0, 15, 30]),
+            ("idle", [0, 20, 40]),
+            ("run2", [0, 11, 22]),
+            ("walk2handed", [0, 12, 23]),
+            ("run", [0, 11, 22]),
+            ("crouch_idle", [0, 15, 29]),
+            ("crawl", [0, 15, 29]),
+            ("crouch_aim_onehanded", [0, 15, 29]),
+        ];
+        let models = [nikita_mdl(), player_mdl()];
+        let labels = ["nikita.mdl", "player.mdl"];
+        for (label, mdl_bytes) in labels.iter().zip(models) {
+            let Some((mut mdl, bytes)) = mdl_bytes else {
+                continue;
+            };
+            let rest_hl = hl_rest_worlds(&mdl);
+            normalize_player_rig(&mut mdl, &bytes);
+            let lift = mdl.root_z_lift;
+            assert!(lift > 30.0, "{label}: lift {lift}");
+            // Mesh vertices: parse lifts the file (bone) coordinates into the
+            // bind world, the bake rotates [-y, x, z] — that is the palette
+            // input. The canonicalized Xash needs the file coordinates
+            // (inverse HL-rest).
+            let mut verts: Vec<(usize, [f32; 3], [f32; 3])> = Vec::new();
+            for bp in &mdl.bodyparts {
+                for model in &bp.models {
+                    for (v, &bone) in model.verts.iter().zip(&model.vertinfo) {
+                        let b = bone as usize;
+                        let raw = transform_point(&invert_rigid(&rest_hl[b]), *v);
+                        verts.push((b, [-v[1], v[0], v[2]], raw));
+                    }
+                }
+            }
+            assert!(!verts.is_empty(), "{label}: no vertices");
+            let mut worst_palette = (0.0_f32, String::new());
+            let mut worst_vertex = (0.0_f32, String::new());
+            let mut worst_sole = 0.0_f32;
+            for &(seq_label, frames) in &cases {
+                let seq = mdl
+                    .sequences
+                    .iter()
+                    .position(|s| s.label.eq_ignore_ascii_case(seq_label))
+                    .unwrap_or_else(|| panic!("{label}: no sequence '{seq_label}'"));
+                // The root z is animated in all sequences of these models —
+                // the lift is valid on every frame.
+                let base = mdl.sequences[seq].animindex;
+                let z_off = u16::from_le_bytes(bytes[base + 4..base + 6].try_into().unwrap());
+                assert_ne!(z_off, 0, "{label} '{seq_label}': root z not animated");
+                let (_, _, keys) = build_clip_keys(&mdl, &bytes, seq).expect("clip keys");
+                // Keys come in per-track blocks (bone-major):
+                // [track(i32), time, t3, q4, scale3].
+                let mut tracks: Vec<Vec<usize>> = vec![Vec::new(); mdl.bones.len()];
+                for (k, chunk) in keys.chunks_exact(12).enumerate() {
+                    tracks[f32::to_bits(chunk[0]) as usize].push(k * 12);
+                }
+                for &frame in &frames {
+                    let locals = xash_bone_locals(&mdl, &bytes, seq, frame);
+                    // The frame lift is measured INDEPENDENTLY on the HLSDK
+                    // port side: min z of the vertices in the authored world
+                    // without a lift — the sole must stand on the entity
+                    // origin (floor).
+                    let truth0 = canon_truth(&mdl, &locals, 0.0);
+                    let sole = verts
+                        .iter()
+                        .map(|(b, _, raw)| transform_point(&truth0[*b], *raw)[2])
+                        .fold(f32::INFINITY, f32::min);
+                    // truth: F∘W_anim per bone (bone worlds of the canonical
+                    // frame) and the same palette with the file inverse-bind.
+                    let truth = canon_truth(&mdl, &locals, -sole);
+                    // Pipeline pose from the clip keys (what the engine plays).
+                    let mut pose: Vec<Matrix3x4> = Vec::with_capacity(mdl.bones.len());
+                    for (i, bone) in mdl.bones.iter().enumerate() {
+                        let off = if tracks[i].len() == 1 {
+                            0
+                        } else {
+                            frame as usize
+                        };
+                        let k = tracks[i][off];
+                        let mut local =
+                            quaternion_matrix([keys[k + 5], keys[k + 6], keys[k + 7], keys[k + 8]]);
+                        local[0][3] = keys[k + 2];
+                        local[1][3] = keys[k + 3];
+                        local[2][3] = keys[k + 4];
+                        pose.push(if bone.parent < 0 {
+                            local
+                        } else {
+                            concat_transforms(&pose[bone.parent as usize], &local)
+                        });
+                    }
+                    // The frame sole in the pipeline render: min z of all
+                    // vertices must lie on the origin (floor, ±1u) — pin of the
+                    // newly measured origin compensation.
+                    let mut sole_pipeline = f32::INFINITY;
+                    for (i, bone) in mdl.bones.iter().enumerate() {
+                        let rest_inv = invert_rigid(&rest_hl[i]);
+                        let cur = concat_transforms(&pose[i], &invert_rigid(&bone.world));
+                        // The pipeline palette acts on the BAKED vertices (the
+                        // bake = C to the right of its input): the reference
+                        // palette is the same as the skinner's, with C^-1 on
+                        // the input.
+                        const C_INV: Matrix3x4 = [
+                            [0.0, 1.0, 0.0, 0.0],
+                            [-1.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                        ];
+                        let truth_palette =
+                            concat_transforms(&concat_transforms(&truth[i], &rest_inv), &C_INV);
+                        let d = matrix_diff(&cur, &truth_palette);
+                        if d > worst_palette.0 {
+                            worst_palette = (d, format!("'{seq_label}' f{frame} bone {i}"));
+                        }
+                        for &(_b, bind, raw) in verts.iter().filter(|(b, ..)| *b == i) {
+                            let via_pipeline = transform_point(&cur, bind);
+                            sole_pipeline = sole_pipeline.min(via_pipeline[2]);
+                            let via_xash = transform_point(&truth[i], raw);
+                            for a in 0..3 {
+                                let dv = (via_pipeline[a] - via_xash[a]).abs();
+                                if dv > worst_vertex.0 {
+                                    worst_vertex = (dv, format!("'{seq_label}' f{frame} bone {i}"));
+                                }
+                            }
+                        }
+                    }
+                    worst_sole = worst_sole.max(sole_pipeline.abs());
+                }
+            }
+            assert!(
+                worst_palette.0 < 2e-3,
+                "{label}: palette diverged from Xash by {} at {}",
+                worst_palette.0,
+                worst_palette.1
+            );
+            assert!(
+                worst_vertex.0 < 2e-3,
+                "{label}: vertex diverged from Xash by {} at {}",
+                worst_vertex.0,
+                worst_vertex.1
+            );
+            assert!(
+                worst_sole < 1.0,
+                "{label}: sole off entity floor by {worst_sole}"
+            );
+        }
+    }
+}

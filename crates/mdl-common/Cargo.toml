@@ -1,0 +1,19 @@
+[package]
+name = "gold-mdl-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "gold_mdl_common"
+path = "src/lib.rs"
+
+[dependencies]
+deerpunk-engine-sdk = { package = "deerpunk-sdk-common", path = "../../../deerpunk/crates/sdk-common" }
+# Required by the `#[game_component]` macro expansion in `components.rs`
+# (it emits `inventory::submit!` and `deerpunk_engine_common::layout_meta::…`
+# paths); not used by hand-written code.
+inventory = "0.3"
+deerpunk-engine-common = { path = "../../../deerpunk/crates/engine-common" }
+serde_json = "1"
+log = "0.4"

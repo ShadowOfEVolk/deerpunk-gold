@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bsp-common",
+    "crates/spr-common",
+    "crates/mdl-common",
+    "crates/bsp-client",
+    "crates/spr-client",
+    "crates/mdl-client",
+    "crates/common",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"

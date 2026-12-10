@@ -1,0 +1,58 @@
+//! GoldSrc BSP30 → worldspawn render mesh + the `bsp://` resource loader.
+//!
+//! Scope: model-0 (worldspawn) geometry grouped per WAD texture ([`wad`]) —
+//! one mesh per distinct miptex, native world-aligned UVs (the repeat sampler
+//! tiles them), plus the lightmap atlas with per-face lightstyles ([`lightmap`])
+//! and the lightstyle animation texture — everything the brush shader needs via
+//! [`world_visual`]. Brush submodels (`#mesh:N`, N>0) stay plain 32-byte meshes.
+//!
+//! URI scheme: `bsp://<path-relative-to-gamedir>[#fragment]`. Fragments:
+//! - `mesh:<model_index>` (or none / bare `N`) → render [`Mesh`];
+//! - `tex:<miptex name>` → single texture [`RgbaImage`] (case-insensitive;
+//!   unknown names serve a 1×1 white texture);
+//! - `lightmap:world` → lightmap atlas [`RgbaImage`] (error if the map has no
+//!   lighting lump);
+//! - `lightstyles` → lightstyle animation [`RgbaImage`].
+//!
+//! Payloads are packed as dynamic loads (`type_tag "dynamic"`, inner tags
+//! `mesh` / `texture-image`). Every loader call re-reads the file from disk;
+//! the host resource cache dedupes by URI.
+
+pub mod components;
+pub mod materials;
+pub mod pvs;
+
+pub mod loaders;
+
+mod atlas;
+mod bsp_entities;
+mod entities;
+mod lightmap;
+mod mesh;
+mod miptex;
+mod records;
+mod surfaces;
+mod visual;
+mod wad;
+
+mod brush_convex;
+mod shapes;
+mod world_light;
+
+pub use brush_convex::{map_brush_convexes, map_brush_convexes_by_model, BrushConvex};
+pub use bsp_entities::{parse_entity_blocks, parse_vec3_str, EntityKv};
+pub use entities::{map_brush_styles, map_entities, map_model_bounds, BrushStyle};
+pub use lightmap::{default_style_curves, style_curve, values_texture, STYLE_COUNT};
+pub use loaders::bsp::register_bsp_loader;
+pub use materials::{
+    surface_name, SurfaceMaterials, SURFACE_CARPET, SURFACE_CONCRETE, SURFACE_DIRT, SURFACE_METAL,
+    SURFACE_WOOD,
+};
+pub use mesh::{map_trimesh, model_mesh, world_mesh};
+pub use shapes::{attach_brush_collider, generate_shapes, BrushShapes};
+pub use surfaces::Surfaces;
+pub use visual::{world_visual, TexGroup, WorldVisual, LIGHTMAP_MAX_MIPS};
+pub use world_light::{LightProbe, WorldLight};
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,16 @@
+[package]
+name = "gold-bsp-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "gold_bsp_client"
+path = "src/lib.rs"
+
+[dependencies]
+log = "0.4"
+glam = "0.33"
+gold-bsp-common = { path = "../bsp-common" }
+gold-common = { path = "../common" }
+deerpunk-engine-sdk = { package = "deerpunk-sdk-common", path = "../../../deerpunk/crates/sdk-common" }
