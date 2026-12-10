@@ -34,9 +34,10 @@ pub(crate) fn parse_miptex_entries(tex: &[u8]) -> Vec<Option<MiptexEntry>> {
         }
         let o = ofs as usize;
         let name = tex.get(o..o + 16).map(cstr16).unwrap_or_default();
-        let embedded_ofs = (o + 28 <= tex.len())
-            .then(|| u32_at(tex, o + 24) as usize)
-            .filter(|&d| d > 0);
+        // `embedded_ofs` is the entry's own directory offset (what
+        // `decode_bsp_miptex` takes), gated on `offsets[0] > 0` = the
+        // entry embeds its mip chain instead of pointing into a wad.
+        let embedded_ofs = (o + 28 <= tex.len() && u32_at(tex, o + 24) > 0).then_some(o);
         out.push(Some(MiptexEntry { name, embedded_ofs }));
     }
     out

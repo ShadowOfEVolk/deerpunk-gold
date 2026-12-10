@@ -110,7 +110,8 @@ fn wad_files_for(bsp_path: &Path, data: &[u8]) -> Vec<wad::WadFile> {
         if let Ok(ents) = crate::entities::map_entities_from_bytes(data, &lumps) {
             for list in ents.iter().filter_map(|e| e.get("wad")) {
                 for part in list.split(';') {
-                    if let Some(name) = Path::new(part.trim()).file_name().and_then(|s| s.to_str())
+                    let basename = part.trim().rsplit(['/', '\\']).next().unwrap_or_default();
+                    if let Some(name) = Path::new(basename).file_name().and_then(|s| s.to_str())
                     {
                         names.push(name.to_owned());
                     }
@@ -148,9 +149,9 @@ fn wad_files_for(bsp_path: &Path, data: &[u8]) -> Vec<wad::WadFile> {
             Err(e) => log::warn!("[gold-bsp] wad '{}': {e}", p.display()),
         }
     }
-    if wads.is_empty() {
-        log::warn!("[gold-bsp] no wads resolved; unresolved textures fall back to white");
-    }
+    // No blanket "no wads resolved" warning: unresolved textures are
+    // reported per-name by the callers (world_visual / texture_rgba), so a
+    // map that needs no wads (all textures embedded) stays quiet.
     wads
 }
 

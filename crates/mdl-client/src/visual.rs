@@ -472,6 +472,12 @@ pub fn load_studio_model(
         tables[0].len(),
         data.skins.len()
     );
+    // The static visual is cached per MODEL path in the caller and outlives
+    // every entity that references it: a prop streaming out drops its
+    // component refs and would otherwise free the slot while the cache still
+    // hands the handle to the next entity of the same model (stale handle →
+    // the mesh is skipped). The map flush clears the registry, releasing it.
+    api.mesh.pin(mesh);
     StudioVisual {
         mesh,
         tables,

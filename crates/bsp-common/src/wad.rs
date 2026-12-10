@@ -180,9 +180,20 @@ fn decode_miptex(
     })
 }
 
-/// Decode a BSP miptex entry (LUMP_TEXTURES slice at `ofs`) that embeds its
-/// pixel data (`offsets[0] > 0`). The palette comes from the wads (BSP30
-/// never stores one); falls back to grayscale if unresolved.
+/// Palette embedded in a BSP miptex entry (BSP30 MIPTEX = the WAD3 MIPTEX
+/// layout + its own 2-byte count and 256×RGB palette). `None` when the
+/// entry carries none (or the count is not 256), so palette-less BSPs keep
+/// the wad/grayscale fallback instead of reading the next entry's bytes.
+fn bsp_entry_palette(tex: &[u8], ofs: usize) -> Option<Vec<[u8; 3]>> {
+    let pal = palette_offset(tex.get(ofs..ofs + 40)?)?;
+    let count = u16::from_le_bytes(tex.get(ofs + pal - 2..ofs + pal)?.try_into().ok()?);
+    (count == 256).then(|| decode_palette(tex, ofs)).flatten()
+}
+
+/// Decode a BSP miptex entry (LUMP_TEXTURES slice at `ofs`, the entry's own
+/// directory offset) that embeds its pixel data (`offsets[0] > 0`). The
+/// entry's embedded palette wins; the wad-supplied one is the fallback, and
+/// grayscale the last resort.
 pub fn decode_bsp_miptex(
     tex: &[u8],
     ofs: usize,
@@ -196,7 +207,7 @@ pub fn decode_bsp_miptex(
     if ofs0 == 0 {
         return Err("no embedded pixel data (external texture)".into());
     }
-    // The pixel block lives inside the same lump; palette is supplied.
+    // The pixel block lives inside the same lump.
     let w = u32_at(entry, 16);
     let h = u32_at(entry, 20);
     if w == 0 || h == 0 || w > 4096 || h > 4096 {
@@ -205,8 +216,8 @@ pub fn decode_bsp_miptex(
     let Some(pixels) = tex.get(ofs + ofs0..ofs + ofs0 + (w as usize) * (h as usize)) else {
         return Err("mip0 data out of range".into());
     };
-    let palette = palette
-        .cloned()
+    let palette = bsp_entry_palette(tex, ofs)
+        .or_else(|| palette.cloned())
         .unwrap_or_else(|| (0..256u32).map(|i| [i as u8; 3]).collect());
     let masked = name.starts_with('{');
     let mut rgba = Vec::with_capacity(pixels.len() * 4);
@@ -262,5 +273,72 @@ mod tests {
         assert!(wad.get("WALL01").is_some());
         // Palette fallback was captured.
         assert!(wad.fallback_palette.is_some());
+    }
+
+    /// Synthetic BSP30 LUMP_TEXTURES: `colors.len()` embedded 8×8 entries
+    /// (mip0 = palette index `entry_index + 1`, palette index 0 black) plus
+    /// one external (name-only) entry. Returns (lump, embedded offsets).
+    fn embedded_lump(colors: &[[u8; 3]]) -> (Vec<u8>, Vec<usize>) {
+        const ENTRY: usize = 40 + 64 + 16 + 4 + 1 + 2 + 768; // mip3 = 1
+        let n = colors.len();
+        let dir = 4 + (n + 1) * 4;
+        let mut lump = vec![0u8; dir + n * ENTRY + 40];
+        lump[0..4].copy_from_slice(&((n + 1) as i32).to_le_bytes());
+        let mut offs = Vec::with_capacity(n);
+        for (i, c) in colors.iter().enumerate() {
+            let o = dir + i * ENTRY;
+            offs.push(o);
+            lump[4 + i * 4..8 + i * 4].copy_from_slice(&(o as i32).to_le_bytes());
+            let name = format!("T{i}");
+            lump[o..o + name.len()].copy_from_slice(name.as_bytes());
+            lump[o + 16..o + 20].copy_from_slice(&8u32.to_le_bytes());
+            lump[o + 20..o + 24].copy_from_slice(&8u32.to_le_bytes());
+            for (k, v) in [40u32, 104, 120, 124].into_iter().enumerate() {
+                lump[o + 24 + k * 4..o + 28 + k * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            lump[o + 40..o + 104].fill(i as u8 + 1); // mip0 indices
+            lump[o + 125..o + 127].copy_from_slice(&256u16.to_le_bytes());
+            let pal = o + 127;
+            lump[pal + (i + 1) * 3..pal + (i + 2) * 3].copy_from_slice(c);
+        }
+        // Last directory slot: external (offsets[0] == 0), name-only.
+        let ext = dir + n * ENTRY;
+        lump[4 + n * 4..8 + n * 4].copy_from_slice(&(ext as i32).to_le_bytes());
+        lump[ext..ext + 8].copy_from_slice(b"EXTERNAL");
+        (lump, offs)
+    }
+
+    #[test]
+    fn bsp_embedded_entries_use_own_offset_and_palette() {
+        let colors = [[10, 20, 30], [200, 100, 50], [1, 2, 3]];
+        let (lump, offs) = embedded_lump(&colors);
+        let entries = crate::miptex::parse_miptex_entries(&lump);
+        assert_eq!(entries.len(), colors.len() + 1);
+        for (i, c) in colors.iter().enumerate() {
+            let e = entries[i].as_ref().expect("embedded entry");
+            assert_eq!(e.embedded_ofs, Some(offs[i]), "directory offset, not mip0");
+            // Decoding each entry by its own offset yields that entry's own
+            // palette color at every texel — distinct entries, distinct data.
+            let t = decode_bsp_miptex(&lump, offs[i], None).expect("decode");
+            assert_eq!((t.width, t.height), (8, 8));
+            assert!(t
+                .rgba
+                .chunks_exact(4)
+                .all(|p| p == [c[0], c[1], c[2], 255]));
+        }
+        assert_eq!(
+            entries[colors.len()].as_ref().unwrap().embedded_ofs,
+            None,
+            "offsets[0] == 0 is external"
+        );
+    }
+
+    #[test]
+    fn bsp_entry_without_palette_uses_fallback() {
+        let (mut lump, offs) = embedded_lump(&[[9, 8, 7]]);
+        lump[offs[0] + 125..offs[0] + 127].copy_from_slice(&0u16.to_le_bytes());
+        let fallback: Vec<[u8; 3]> = (0..256).map(|_| [77, 88, 99]).collect();
+        let t = decode_bsp_miptex(&lump, offs[0], Some(&fallback)).expect("decode");
+        assert!(t.rgba.chunks_exact(4).all(|p| p == [77, 88, 99, 255]));
     }
 }

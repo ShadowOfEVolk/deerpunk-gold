@@ -58,6 +58,7 @@ use gold_mdl_common::STUDIO_NF_ADDITIVE;
 
 use crate::studio_light::StudioLight;
 use crate::visual::StudioVisual;
+use crate::yaw::{LookJoint, TwistJoint, YawBones};
 
 /// Skinned variant of the studio shader (gamedir `shaders/studio_skinned.wgsl`):
 /// the same LightDemo light (baked + clustered point) as `studio.wgsl`, but
@@ -1029,9 +1030,15 @@ struct ModelAnim {
     clips: Vec<(u32, bool)>,
     /// Parsed .mdl (bones/sequences/submodels) for the lazy variants.
     mdl: MdlAnim,
+    /// Raw .mdl bytes: re-sampled by [`AnimState::posed_look_joints`] (the
+    /// engine does not expose the sampled pose, so gold rebuilds the chain's
+    /// current-frame worlds itself).
+    data: Vec<u8>,
     /// Look-driver bones (head, neck): "Bip01 Head" + its parent.
     /// `None` — no head (not a biped). Bone order = skeleton joints.
     head_neck: Option<(u32, u32)>,
+    /// Torso twist chain + look pair ([`YawBones`]). `None` — not a biped.
+    yaw: Option<YawBones>,
     /// "Upper body" mask (subtree of "Bip01 Spine": spine chain, arms, neck,
     /// head) for the aim overlay of layers. `None` — no spine (not a biped).
     upper_mask: Option<[u64; 4]>,
@@ -1140,6 +1147,36 @@ impl AnimState {
         self.models.get(key)?.head_neck
     }
 
+    /// Torso twist chain + look pair of the entity's skinned model (pelvis →
+    /// last spine bone below the neck, plus head/neck). No entry / not a biped
+    /// — `None`.
+    pub fn yaw_bones(&self, e: EntityId) -> Option<&YawBones> {
+        let key = &self.entries.get(&e)?.key;
+        self.models.get(key)?.yaw.as_ref()
+    }
+
+    /// Look joints (head, neck) with axes in each bone's parent frame AS POSED
+    /// by the entity's clip `clip` at `time` — the frame the engine applies an
+    /// additive `PoseOverride` delta in (see [`posed_look_joints_at`]). The
+    /// engine does not expose the sampled pose, so gold re-samples the clip
+    /// keys it built. `None` — no entry/clip (the caller keeps the rest-frame
+    /// [`YawBones`], a few degrees off while the spine bends).
+    pub fn posed_look_joints(
+        &self,
+        e: EntityId,
+        clip: u8,
+        time: f32,
+    ) -> Option<(LookJoint, LookJoint)> {
+        let key = &self.entries.get(&e)?.key;
+        let model = self.models.get(key)?;
+        let s = model.mdl.sequences.get(clip as usize)?;
+        if !(s.fps > 0.0) {
+            return None;
+        }
+        let frame = ((time.max(0.0) * s.fps) as u32).min(s.numframes.saturating_sub(1));
+        posed_look_joints_at(&model.mdl, &model.data, clip as usize, frame)
+    }
+
     /// This entity's per-sequence (clip handle, looping) table, or `None` when
     /// it has no skinned entry.
     pub fn clips(&self, e: EntityId) -> Option<&[(u32, bool)]> {
@@ -1159,6 +1196,23 @@ impl AnimState {
     pub fn upper_mask(&self, e: EntityId) -> Option<[u64; 4]> {
         let key = &self.entries.get(&e)?.key;
         self.models.get(key)?.upper_mask
+    }
+
+    /// Joint mask for an explicit bone-name list (case-insensitive), bit `i`
+    /// per matching bone in skeleton order — the same caller-joint order as
+    /// [`Self::upper_mask`]. `None` — no entry or no name matched.
+    pub fn bone_mask(&self, e: EntityId, names: &[String]) -> Option<[u64; 4]> {
+        let key = &self.entries.get(&e)?.key;
+        let model = self.models.get(key)?;
+        let mut mask = [0u64; 4];
+        let mut any = false;
+        for (i, bone) in model.mdl.bones.iter().enumerate().take(256) {
+            if names.iter().any(|n| bone.name.eq_ignore_ascii_case(n)) {
+                mask[i / 64] |= 1 << (i % 64);
+                any = true;
+            }
+        }
+        any.then_some(mask)
     }
 
     /// Full reset (scene flush / reconnect / epoch bump): the client entities
@@ -1354,10 +1408,15 @@ pub fn ensure_entity(
 /// which receives the model's clip table and parsed sequences. The
 /// `AnimationPlayer` lives on the entity itself (the bone palette is there
 /// too — the engine tick reads the pair on the same entity).
+///
+/// `skip` excludes entities whose playback the caller drives itself (e.g. a
+/// client animation graph) — they are not touched, so there is no same-frame
+/// competing write to the base clip.
 pub fn sync_sequences(
     api: &EngineApi,
     anim: &mut AnimState,
     fallback: impl Fn(&[(u32, bool)], &[MdlSeq]) -> Option<(usize, u32, bool)>,
+    skip: impl Fn(EntityId) -> bool,
 ) {
     let w = &api.client_world;
     let studio_anim_id = StudioAnim::index();
@@ -1370,6 +1429,7 @@ pub fn sync_sequences(
         .entries
         .keys()
         .copied()
+        .filter(|&e| !skip(e))
         .filter_map(|e| {
             w.get::<StudioAnim>(e, studio_anim_id)
                 .map(|s| (e, s.sequence))
@@ -1474,7 +1534,9 @@ fn ensure_model<'a>(
                             root_z_lift: 0.0,
                             root_canon: false,
                         },
+                        data: Vec::new(),
                         head_neck: None,
+                        yaw: None,
                         upper_mask: None,
                         visual: None,
                         refs: 0,
@@ -1563,6 +1625,150 @@ fn head_neck_bones(bones: &[MdlBone]) -> Option<(u32, u32)> {
     (parent >= 0).then_some((head as u32, parent as u32))
 }
 
+/// Model axis row `row` (0 = `+X` right, 2 = `+Z` up) expressed in `child`'s
+/// PARENT REST frame — the row of the parent's rest world rotation (`Wᵀ·e_row`).
+/// Exact for a yaw about the model up (invariant to a parent yaw, the twist);
+/// the pitch needs the parent's POSED frame ([`posed_look_joints_at`]). The rest
+/// worlds are orthonormal, so the row is unit; a degenerate one is rejected.
+fn parent_axis(bones: &[MdlBone], child: usize, row: usize) -> Option<[f32; 3]> {
+    let parent = bones[child].parent;
+    // No parent: the authored model axes (identity frame).
+    let a = if parent < 0 {
+        [(row == 0) as u8 as f32, 0.0, (row == 2) as u8 as f32]
+    } else {
+        let w = bones[parent as usize].world;
+        [w[row][0], w[row][1], w[row][2]]
+    };
+    let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    (len > 1e-6).then(|| [a[0] / len, a[1] / len, a[2] / len])
+}
+
+/// The look joint of `bone`: model up (yaw) and model right (pitch) in its
+/// parent REST frame — the yaw half is exact, the pitch half is only a fallback
+/// (the parent's POSED frame is what the engine's `delta × sampled` acts in;
+/// see [`posed_look_joints_at`]). `None` if either axis is degenerate.
+fn look_joint(bones: &[MdlBone], bone: usize) -> Option<LookJoint> {
+    Some(LookJoint {
+        bone: bone as u32,
+        yaw_axis: parent_axis(bones, bone, 2)?,
+        pitch_axis: parent_axis(bones, bone, 0)?,
+    })
+}
+
+/// Look joints with the axes in each bone's PARENT frame AS POSED by sequence
+/// `seq` at `frame` — the frame an additive `PoseOverride` delta really acts in
+/// (`apply_pose_overrides` left-multiplies the SAMPLED local, i.e. the parent's
+/// current-clip frame, not its rest frame: model-up survives a parent yaw but
+/// model-right does not, so a rest-frame pitch axis rolls the head). Rebuilds
+/// the chain's model-space worlds from the file exactly as the clip does
+/// (per-frame GoldSrc pose; the engine interpolates between the same keys).
+/// `None` — not a biped / bad sequence / degenerate axis.
+fn posed_look_joints_at(
+    mdl: &MdlAnim,
+    data: &[u8],
+    seq: usize,
+    frame: u32,
+) -> Option<(LookJoint, LookJoint)> {
+    let (head, neck) = head_neck_bones(&mdl.bones)?;
+    let s = mdl.sequences.get(seq)?;
+    // Model-space worlds of the chain root..=neck (MDL order = parents first).
+    let mut worlds: Vec<Matrix3x4> = Vec::with_capacity(neck as usize + 1);
+    for i in 0..=neck as usize {
+        let bone = &mdl.bones[i];
+        let v = sample_bone_value(data, s, bone, i, frame);
+        let mut q = angle_quaternion([v[3], v[4], v[5]]);
+        let (mut tx, ty, tz) = (v[0], v[1], v[2]);
+        if i == 0 && mdl.root_canon {
+            // Same player_frame canonicalization as [`build_clip_keys`].
+            q = quat_mul(RZ90_QUAT, q);
+            tx = -v[1];
+        }
+        let mut local = quaternion_matrix(q);
+        local[0][3] = tx;
+        local[1][3] = ty;
+        local[2][3] = tz;
+        let world = if bone.parent < 0 {
+            local
+        } else {
+            concat_transforms(&worlds[bone.parent as usize], &local)
+        };
+        worlds.push(world);
+    }
+    let axis = |child: usize, row: usize| -> Option<[f32; 3]> {
+        let p = mdl.bones[child].parent;
+        if p < 0 {
+            return None;
+        }
+        let w = &worlds[p as usize];
+        let a = [w[row][0], w[row][1], w[row][2]];
+        let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        (len > 1e-6).then(|| [a[0] / len, a[1] / len, a[2] / len])
+    };
+    Some((
+        LookJoint {
+            bone: head,
+            yaw_axis: axis(head as usize, 2)?,
+            pitch_axis: axis(head as usize, 0)?,
+        },
+        LookJoint {
+            bone: neck,
+            yaw_axis: axis(neck as usize, 2)?,
+            pitch_axis: axis(neck as usize, 0)?,
+        },
+    ))
+}
+
+/// Torso twist chain of a biped: the pelvis (the bone that roots BOTH legs)
+/// up to the last spine bone below the neck, root→head order, plus the
+/// head/neck look pair. Each joint carries the model-up axis in its parent
+/// frame (see [`parent_axis`]). `None` — not a biped (no legs / no pelvis /
+/// the spine does not hang off the pelvis / a degenerate axis). Bone order =
+/// skeleton joints.
+fn torso_yaw_bones(bones: &[MdlBone]) -> Option<YawBones> {
+    let find = |n: &str| bones.iter().position(|b| b.name.eq_ignore_ascii_case(n));
+    let head = find("Bip01 Head")?;
+    let neck = bones[head].parent;
+    if neck < 0 {
+        return None;
+    }
+    let neck = neck as usize;
+    // The pelvis roots both legs: their (common) parent.
+    let (l, r) = (find("Bip01 L Leg")?, find("Bip01 R Leg")?);
+    let (lp, rp) = (bones[l].parent, bones[r].parent);
+    if lp < 0 || lp != rp {
+        return None;
+    }
+    let pelvis = lp as usize;
+    // Chain: walk up from the neck's parent to the pelvis (inclusive), then
+    // flip to root→head order. A hierarchy that never reaches the pelvis is
+    // not the biped shape we drive.
+    let mut chain = Vec::new();
+    let mut cur = neck;
+    loop {
+        let p = bones[cur].parent;
+        if p < 0 || chain.len() >= crate::yaw::YAW_CHAIN_MAX {
+            return None;
+        }
+        let p = p as usize;
+        chain.push(p as u32);
+        if p == pelvis {
+            break;
+        }
+        cur = p;
+    }
+    chain.reverse();
+    // Each joint twists about the model up axis expressed in its parent frame.
+    let chain = chain
+        .into_iter()
+        .map(|bone| parent_axis(bones, bone as usize, 2).map(|axis| TwistJoint { bone, axis }))
+        .collect::<Option<Vec<_>>>()?;
+    Some(YawBones {
+        chain,
+        head: look_joint(bones, head)?,
+        neck: look_joint(bones, neck)?,
+    })
+}
+
 /// First-person mask (legacy `FP_HIDE_HANDS_HEAD`): the `hands` and `head`
 /// bodyparts are disabled entirely, `body`/`legs` stay visible. Matched by
 /// name from the model file, case-insensitive.
@@ -1593,6 +1799,7 @@ fn build_model(api: &EngineApi, path: &str, player_frame: bool) -> Result<ModelA
 
     // --- skeleton: parents (i16, MDL order = depth-first) + rest-pose SoA ---
     let head_neck = head_neck_bones(&mdl.bones);
+    let yaw = torso_yaw_bones(&mdl.bones);
     let upper_mask = upper_body_mask(&mdl.bones);
     let parents: Vec<i16> = mdl.bones.iter().map(|b| b.parent).collect();
     let elements = joints.div_ceil(4);
@@ -1684,7 +1891,9 @@ fn build_model(api: &EngineApi, path: &str, player_frame: bool) -> Result<ModelA
         joints,
         clips,
         mdl,
+        data: bytes,
         head_neck,
+        yaw,
         upper_mask,
         visual: None,
         refs: 0,
@@ -2075,6 +2284,147 @@ mod tests {
             return;
         };
         assert_eq!(head_neck_bones(&mdl.bones), Some((33, 6)));
+    }
+
+    /// Torso twist chain on the real player models: the pelvis (roots both
+    /// legs) up to the last spine bone below the neck, root→head order, plus
+    /// the head/neck pair. All three share the shape (nikita's order differs).
+    /// The axes are the model up in each parent frame: the pelvis (parent =
+    /// root) takes `+Z`; the spine's parent is the pelvis, whose local `+X` is
+    /// the model up — this is the axis `from_rotation_z` got wrong.
+    #[test]
+    fn player_torso_yaw_chain_is_pelvis_to_spine3() {
+        let bones_of = |yb: &YawBones| yb.chain.iter().map(|j| j.bone).collect::<Vec<_>>();
+        let Some((mut mdl, bytes)) = nikita_mdl() else {
+            return;
+        };
+        normalize_player_rig(&mut mdl, &bytes);
+        let yb = torso_yaw_bones(&mdl.bones).expect("nikita chain");
+        assert_eq!(bones_of(&yb), vec![1, 2, 3, 4, 5]);
+        assert_eq!((yb.head.bone, yb.neck.bone), (33, 6));
+        assert!(
+            (yb.chain[0].axis[2] - 1.0).abs() < 1e-3,
+            "pelvis up axis {:?}",
+            yb.chain[0].axis
+        );
+        assert!(
+            (yb.chain[1].axis[0] - 1.0).abs() < 1e-3,
+            "spine up axis {:?}",
+            yb.chain[1].axis
+        );
+
+        let Some((mut mdl, bytes)) = player_mdl() else {
+            return;
+        };
+        normalize_player_rig(&mut mdl, &bytes);
+        let yb = torso_yaw_bones(&mdl.bones).expect("player chain");
+        assert_eq!(bones_of(&yb), vec![1, 8, 9, 10, 11]);
+        assert_eq!((yb.head.bone, yb.neck.bone), (13, 12));
+
+        let Some(bytes) = read_mdl("models/player/women.mdl") else {
+            return;
+        };
+        let mut mdl = parse_mdl_anim(&bytes, "women.mdl").expect("parse women.mdl");
+        normalize_player_rig(&mut mdl, &bytes);
+        let yb = torso_yaw_bones(&mdl.bones).expect("women chain");
+        assert_eq!(bones_of(&yb), vec![1, 8, 9, 10, 11]);
+        assert_eq!((yb.head.bone, yb.neck.bone), (13, 12));
+    }
+
+    /// Proof on the real nikita rig: twisting the pelvis→spine chain by 90°
+    /// about each joint's model-up axis, with the head/neck compensation, is a
+    /// pure rotation about the model up axis — every joint keeps its height,
+    /// the legs swing to the side by 90°, and the head keeps its facing. The
+    /// OLD `from_rotation_z(-angle)` on the spine (its parent frame's Z is NOT
+    /// the model up) drags the head down by ~23 units and turns it sideways.
+    #[test]
+    fn twist_rotates_about_model_up_not_bone_z() {
+        let Some((mut mdl, bytes)) = nikita_mdl() else {
+            return;
+        };
+        normalize_player_rig(&mut mdl, &bytes);
+        let yb = torso_yaw_bones(&mdl.bones).expect("chain");
+        let pelvis = yb.chain[0].bone as usize;
+
+        let total = std::f32::consts::FRAC_PI_2;
+        let mut angles = [0.0f32; crate::yaw::YAW_CHAIN_MAX];
+        let chest = crate::yaw::distribute_yaw(total, &mut angles[..yb.chain.len()], 0.0);
+        let (comp_head, comp_neck) = crate::yaw::yaw_compensation(chest);
+
+        // Delta per bone, the way the game layer builds it.
+        let delta = |i: usize| -> Option<glam::Quat> {
+            if let Some(k) = yb.chain.iter().position(|j| j.bone as usize == i) {
+                return Some(crate::yaw::twist(yb.chain[k].axis, angles[k]));
+            }
+            if i == yb.head.bone as usize {
+                return Some(crate::yaw::look_delta(&yb.head, comp_head, 0.0));
+            }
+            if i == yb.neck.bone as usize {
+                return Some(crate::yaw::look_delta(&yb.neck, comp_neck, 0.0));
+            }
+            None
+        };
+
+        // Rest model-space worlds and the delta-applied pose, composed the way
+        // the engine does (locals parent-by-parent, `world = parent ∘ local`).
+        let rest: Vec<Matrix3x4> = mdl.bones.iter().map(|b| b.world).collect();
+        let mut posed: Vec<Matrix3x4> = Vec::with_capacity(rest.len());
+        for (i, bone) in mdl.bones.iter().enumerate() {
+            let local = match delta(i) {
+                Some(q) => concat_transforms(&quaternion_matrix(q.to_array()), &bone.rest_local),
+                None => bone.rest_local,
+            };
+            let world = if bone.parent < 0 {
+                local
+            } else {
+                concat_transforms(&posed[bone.parent as usize], &local)
+            };
+            posed.push(world);
+        }
+
+        // (c) No bone's up coordinate moves: the chain rotates about the model
+        // up axis, so every joint keeps its height exactly.
+        for (i, (r, p)) in rest.iter().zip(&posed).enumerate() {
+            assert!(
+                (r[2][3] - p[2][3]).abs() < 1e-3,
+                "bone {i} '{}' z {} -> {}",
+                mdl.bones[i].name,
+                r[2][3],
+                p[2][3]
+            );
+        }
+
+        // (a) The legs swing to the side by ~90° about the pelvis vertical,
+        // their height unchanged.
+        let wrap = |a: f32| {
+            (a + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI
+        };
+        let (px, py) = (rest[pelvis][0][3], rest[pelvis][1][3]);
+        let mut swung = 0;
+        for (i, bone) in mdl.bones.iter().enumerate() {
+            if bone.parent != pelvis as i16 || yb.chain.iter().any(|j| j.bone as usize == i) {
+                continue;
+            }
+            let ang = |w: &Matrix3x4| (w[1][3] - py).atan2(w[0][3] - px);
+            let d = wrap(ang(&posed[i]) - ang(&rest[i]));
+            assert!(
+                (d + total).abs() < 1e-3,
+                "leg {i} '{}' swung {}",
+                bone.name,
+                d.to_degrees()
+            );
+            assert!((posed[i][2][3] - rest[i][2][3]).abs() < 1e-3);
+            swung += 1;
+        }
+        assert!(swung >= 2, "both legs checked ({swung})");
+
+        // (b) The head keeps its model-space facing (chain + compensation sum
+        // to zero above the chest).
+        let head = yb.head.bone as usize;
+        let fwd = |w: &Matrix3x4| [w[0][1], w[1][1], w[2][1]];
+        let (f0, f1) = (fwd(&rest[head]), fwd(&posed[head]));
+        let d: f32 = (0..3).map(|k| (f0[k] - f1[k]).powi(2)).sum::<f32>().sqrt();
+        assert!(d < 1e-3, "head forward moved {d}: {f0:?} -> {f1:?}");
     }
 
     /// linearmovement.x of the locomotion sequences = path per cycle (taken
@@ -2481,5 +2831,161 @@ mod tests {
                 "{label}: sole off entity floor by {worst_sole}"
             );
         }
+    }
+
+    /// Model-space worlds of the chain root..=head at `seq`/`frame`, composed
+    /// the way the engine does (`world = parent ∘ local`), with an optional
+    /// additive look delta on the head/neck (the production path).
+    fn look_chain_worlds(
+        mdl: &MdlAnim,
+        data: &[u8],
+        seq: usize,
+        frame: u32,
+        head: usize,
+        neck: usize,
+        delta: Option<(glam::Quat, glam::Quat)>,
+    ) -> Vec<Matrix3x4> {
+        let s = &mdl.sequences[seq];
+        let mut w: Vec<Matrix3x4> = Vec::with_capacity(head + 1);
+        for i in 0..=head {
+            let bone = &mdl.bones[i];
+            let v = sample_bone_value(data, s, bone, i, frame);
+            let mut q = angle_quaternion([v[3], v[4], v[5]]);
+            let (mut tx, ty, tz) = (v[0], v[1], v[2]);
+            if i == 0 && mdl.root_canon {
+                q = quat_mul(RZ90_QUAT, q);
+                tx = -v[1];
+            }
+            let mut local = quaternion_matrix(q);
+            local[0][3] = tx;
+            local[1][3] = ty;
+            local[2][3] = tz;
+            if let Some((dh, dn)) = delta {
+                let d = if i == head {
+                    Some(dh)
+                } else if i == neck {
+                    Some(dn)
+                } else {
+                    None
+                };
+                if let Some(d) = d {
+                    local = concat_transforms(&quaternion_matrix(d.to_array()), &local);
+                }
+            }
+            let world = if bone.parent < 0 {
+                local
+            } else {
+                concat_transforms(&w[bone.parent as usize], &local)
+            };
+            w.push(world);
+        }
+        w
+    }
+
+    fn rot3(m: &Matrix3x4) -> [[f32; 3]; 3] {
+        [
+            [m[0][0], m[0][1], m[0][2]],
+            [m[1][0], m[1][1], m[1][2]],
+            [m[2][0], m[2][1], m[2][2]],
+        ]
+    }
+    fn mul3(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+        let mut o = [[0.0f32; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
+            }
+        }
+        o
+    }
+    fn t3(m: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+        let mut o = [[0.0f32; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                o[i][j] = m[j][i];
+            }
+        }
+        o
+    }
+    fn app3(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+        [
+            m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+            m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+            m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+        ]
+    }
+
+    /// Proof on the real nikita rig: a +30° look pitch through the production
+    /// path (`delta × sampled`, delta in the parent's CURRENT-clip frame) is a
+    /// clean pitch about the model right axis — the head's forward gains a
+    /// vertical component (points up), its right stays horizontal, its up does
+    /// not tilt sideways. The OLD rest-frame axes (`YawBones`) roll the head
+    /// about model forward, because the idle clip poses the neck's parent frame
+    /// ~81° in yaw (the player bind root is 90° off the animation root).
+    #[test]
+    fn look_pitch_uses_the_parents_posed_frame_not_rest() {
+        let Some((mut mdl, bytes)) = nikita_mdl() else {
+            return;
+        };
+        normalize_player_rig(&mut mdl, &bytes);
+        let (head, neck) = head_neck_bones(&mdl.bones).expect("head/neck");
+        let (head, neck) = (head as usize, neck as usize);
+        let seq = mdl
+            .sequences
+            .iter()
+            .position(|s| s.label.eq_ignore_ascii_case("idle"))
+            .expect("idle sequence");
+        let pitch = 30f32.to_radians();
+
+        let base = look_chain_worlds(&mdl, &bytes, seq, 0, head, neck, None);
+        let rest = rot3(&base[head]);
+
+        // Net rotation the look applied to the head, in model space.
+        let net = |jh: &crate::yaw::LookJoint, jn: &crate::yaw::LookJoint, yaw: f32, pitch: f32| {
+            let dh = crate::yaw::look_delta(jh, yaw * 0.6, pitch * 0.6);
+            let dn = crate::yaw::look_delta(jn, yaw * 0.4, pitch * 0.4);
+            let w = look_chain_worlds(&mdl, &bytes, seq, 0, head, neck, Some((dh, dn)));
+            mul3(&rot3(&w[head]), &t3(&rest))
+        };
+
+        // Production: the parent's posed frame.
+        let (ph, pn) = posed_look_joints_at(&mdl, &bytes, seq, 0).expect("posed joints");
+        let q = net(&ph, &pn, 0.0, pitch);
+        let fwd = app3(&q, [0.0, 1.0, 0.0]);
+        let right = app3(&q, [1.0, 0.0, 0.0]);
+        let up = app3(&q, [0.0, 0.0, 1.0]);
+        // Forward points up (+Z) by sin 30°; right stays model-right; up stays
+        // in the model Y-Z plane (no sideways tilt).
+        assert!((fwd[2] - pitch.sin()).abs() < 1e-3, "forward up {fwd:?}");
+        assert!(right[2].abs() < 1e-3, "right horizontal {right:?}");
+        assert!(up[0].abs() < 1e-3, "up no sideways tilt {up:?}");
+        assert!((right[0] - 1.0).abs() < 1e-3, "right stays +X {right:?}");
+
+        // The old rest-frame axes roll the head about model forward: the same
+        // look keeps the forward put and spins the head's right/up sideways.
+        let yb = torso_yaw_bones(&mdl.bones).expect("chain");
+        let qr = net(&yb.head, &yb.neck, 0.0, pitch);
+        let right_r = app3(&qr, [1.0, 0.0, 0.0]);
+        let fwd_r = app3(&qr, [0.0, 1.0, 0.0]);
+        assert!(
+            fwd_r[2].abs() < 0.2 && right_r[2].abs() > 0.3,
+            "rest axes should roll (forward flat, right swung down): {fwd_r:?} {right_r:?}"
+        );
+
+        // Yaw through the posed frame: the head's forward turns horizontally
+        // (stays flat), the up vector stays vertical.
+        let yaw = 30f32.to_radians();
+        let qy = net(&ph, &pn, yaw, 0.0);
+        let fwd_y = app3(&qy, [0.0, 1.0, 0.0]);
+        let up_y = app3(&qy, [0.0, 0.0, 1.0]);
+        assert!(fwd_y[2].abs() < 1e-3, "yaw forward horizontal {fwd_y:?}");
+        assert!(
+            up_y[0].abs() < 1e-3 && up_y[1].abs() < 1e-3,
+            "yaw up vertical {up_y:?}"
+        );
+        assert!(
+            (fwd_y[0].abs() - yaw.sin()).abs() < 1e-3,
+            "yaw turns forward {fwd_y:?}"
+        );
     }
 }
