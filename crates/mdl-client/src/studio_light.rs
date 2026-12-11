@@ -147,6 +147,17 @@ impl StudioLight {
         &self.values
     }
 
+    /// Baked diffuse (linear RGB) at `pos` under the current style values —
+    /// the same probe `aux_at` samples, without an entity or a cache. For
+    /// scene-level consumers that are not entities (e.g. the engine's
+    /// lit-particle ambient). No sampler → white, mirroring `aux_at`.
+    pub fn sample_rgb(&self, pos: [f32; 3]) -> [f32; 3] {
+        match self.sampler.as_ref() {
+            Some(light) => light.sample(pos).resolve(&self.values),
+            None => [1.0, 1.0, 1.0],
+        }
+    }
+
     /// Packed `uniform_aux` for `entity` at `pos`, one hash lookup: a
     /// position hit returns the live aux, a move (or first sight) samples
     /// the probe and packs under the current values.
