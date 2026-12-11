@@ -252,17 +252,71 @@ impl WorldLight {
     /// Fullbright for maps without a lighting lump; black for a lit-map
     /// miss.
     pub fn sample(&self, origin: [f32; 3]) -> LightProbe {
-        let Some((rgb, light)) = self.lighting.as_ref() else {
+        if !self.has_lighting() {
             return LightProbe::FULLBRIGHT;
-        };
-        let Some(root) = self.root else {
-            return LightProbe::BLACK; // lit map, unusable node tree
-        };
+        }
         let start = [origin[0], origin[1], origin[2] + 8.0];
-        let end = [origin[0], origin[1], origin[2] - 2048.0];
-        let mut visits = TRACE_VISITS;
-        self.descend(root, start, end, 0, &mut visits, *rgb, light)
+        // A lit map with an unusable node tree has no hit: the `trace` miss
+        // is the same `LightProbe::BLACK` the old inline path returned.
+        // `2056 = 8 + 2048` reproduces the classic `origin+8 → origin-2048`
+        // span exactly (`start + dir·max_dist == origin - 2048`). Nearest
+        // luxel keeps the FWGS-parity studio samples bit-identical.
+        self.trace_impl(start, [0.0, 0.0, -1.0], 2056.0, false)
             .unwrap_or(LightProbe::BLACK)
+    }
+
+    /// Whether the map carries a lighting lump. An unlit map samples
+    /// fullbright ([`LightProbe::FULLBRIGHT`]); a lit map never does.
+    pub fn has_lighting(&self) -> bool {
+        self.lighting.is_some()
+    }
+
+    /// The distinct light style rows owned by the map's traceable faces, in
+    /// ascending order. A light grid builds one slot per entry.
+    pub fn used_styles(&self) -> Vec<u8> {
+        let mut seen = [false; STYLE_COUNT];
+        for f in &self.faces {
+            for &s in f.styles.iter().take(f.nstyles as usize) {
+                if (s as usize) < STYLE_COUNT {
+                    seen[s as usize] = true;
+                }
+            }
+        }
+        (0..STYLE_COUNT)
+            .filter(|&s| seen[s])
+            .map(|s| s as u8)
+            .collect()
+    }
+
+    /// First traceable face along `origin → origin + dir·max_dist`, sampled
+    /// per style slot — the fixed ±axis gather a light grid bakes from. The
+    /// hit luxel is **bilinearly** blended across the face's lightmap
+    /// rectangle. `None` on a miss: no traceable face (including every ray
+    /// of an unlit map). Faces without a lightmap block are skipped exactly
+    /// as in [`sample`](Self::sample), so the trace continues past solid /
+    /// tool faces to the first lit surface.
+    pub fn trace(&self, origin: [f32; 3], dir: [f32; 3], max_dist: f32) -> Option<LightProbe> {
+        self.trace_impl(origin, dir, max_dist, true)
+    }
+
+    /// Shared descent for [`sample`](Self::sample) (nearest luxel) and
+    /// [`trace`](Self::trace) (bilinear).
+    fn trace_impl(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        bilinear: bool,
+    ) -> Option<LightProbe> {
+        let (rgb, light) = self.lighting.as_ref()?;
+        let root = self.root?;
+        let end = [
+            origin[0] + dir[0] * max_dist,
+            origin[1] + dir[1] * max_dist,
+            origin[2] + dir[2] * max_dist,
+        ];
+        let mut visits = TRACE_VISITS;
+        self.descend(root, origin, end, 0, &mut visits, *rgb, light, bilinear)
     }
 
     /// Near-to-far node descent (FWGS `R_RecursiveLightPoint`): same-side
@@ -279,6 +333,7 @@ impl WorldLight {
         visits: &mut u32,
         rgb: bool,
         light: &[u8],
+        bilinear: bool,
     ) -> Option<LightProbe> {
         if depth > TRACE_DEPTH {
             return None;
@@ -313,12 +368,14 @@ impl WorldLight {
             ];
             // Near side first.
             if let Some(c) = Self::child_node(node.children[side as usize], &self.nodes) {
-                if let Some(p) = self.descend(c, start, mid, depth + 1, visits, rgb, light) {
+                if let Some(p) =
+                    self.descend(c, start, mid, depth + 1, visits, rgb, light, bilinear)
+                {
                     return Some(p);
                 }
             }
             // This node's faces at the crossing point.
-            if let Some(p) = self.faces_at(node, mid, rgb, light) {
+            if let Some(p) = self.faces_at(node, mid, rgb, light, bilinear) {
                 return Some(p);
             }
             // Far side (tail call).
@@ -348,6 +405,7 @@ impl WorldLight {
         mid: [f32; 3],
         rgb: bool,
         light: &[u8],
+        bilinear: bool,
     ) -> Option<LightProbe> {
         let lighting = Lighting { data: light, rgb };
         let start = node.firstface as usize;
@@ -370,11 +428,29 @@ impl WorldLight {
             if ds > f.exts[0] as f32 || dt > f.exts[1] as f32 {
                 continue;
             }
-            let w = f.width;
-            let h = f.height;
+            let w = f.width as usize;
+            let h = f.height as usize;
             let bpt = lighting.bytes_per_texel();
-            let lx = ((ds / 16.0).round() as i64).clamp(0, w as i64 - 1) as usize;
-            let ly = ((dt / 16.0).round() as i64).clamp(0, h as i64 - 1) as usize;
+            // Luxel coordinate: the projected point lands in `[0, w-1] ×
+            // [0, h-1]` (the extents are exactly `(w-1)·16`). The studio
+            // path samples the nearest luxel (FWGS parity); the light grid
+            // blends the four surrounding luxels.
+            let fxl = (ds / 16.0).clamp(0.0, (w - 1) as f32);
+            let fyl = (dt / 16.0).clamp(0.0, (h - 1) as f32);
+            let (x0, x1, tx) = if bilinear {
+                let x0 = fxl.floor() as usize;
+                (x0, (x0 + 1).min(w - 1), fxl - x0 as f32)
+            } else {
+                let x = fxl.round() as usize;
+                (x, x, 0.0)
+            };
+            let (y0, y1, ty) = if bilinear {
+                let y0 = fyl.floor() as usize;
+                (y0, (y0 + 1).min(h - 1), fyl - y0 as f32)
+            } else {
+                let y = fyl.round() as usize;
+                (y, y, 0.0)
+            };
             let mut probe = LightProbe {
                 styles: f.styles,
                 samples: [[0.0; 3]; STYLE_SLOTS],
@@ -386,21 +462,35 @@ impl WorldLight {
                 let Some(block) = lighting.slot_block(f.block_ofs as usize, band, texels) else {
                     break;
                 };
-                let base = (ly * w as usize + lx) * bpt;
-                probe.samples[band] = if rgb {
-                    [
-                        block[base] as f32 / 255.0,
-                        block[base + 1] as f32 / 255.0,
-                        block[base + 2] as f32 / 255.0,
-                    ]
-                } else {
-                    let v = block[base] as f32 / 255.0;
-                    [v; 3]
-                };
+                let c00 = texel(block, w, x0, y0, bpt, rgb);
+                let c10 = texel(block, w, x1, y0, bpt, rgb);
+                let c01 = texel(block, w, x0, y1, bpt, rgb);
+                let c11 = texel(block, w, x1, y1, bpt, rgb);
+                probe.samples[band] = [0usize, 1, 2].map(|c| {
+                    let top = c00[c] + (c10[c] - c00[c]) * tx;
+                    let bot = c01[c] + (c11[c] - c01[c]) * tx;
+                    top + (bot - top) * ty
+                });
             }
             return Some(probe);
         }
         None
+    }
+}
+
+/// One lightmap texel as linear RGB (`bpt` bytes per texel; a mono texel
+/// replicates its single channel).
+fn texel(block: &[u8], w: usize, x: usize, y: usize, bpt: usize, rgb: bool) -> [f32; 3] {
+    let base = (y * w + x) * bpt;
+    if rgb {
+        [
+            block[base] as f32 / 255.0,
+            block[base + 1] as f32 / 255.0,
+            block[base + 2] as f32 / 255.0,
+        ]
+    } else {
+        let v = block[base] as f32 / 255.0;
+        [v; 3]
     }
 }
 
@@ -630,6 +720,43 @@ mod tests {
                 && approx(r[2], 2.0 / 255.0 * gain),
             "{r:?}"
         );
+    }
+
+    #[test]
+    fn directional_trace_matches_sample_and_reports_styles() {
+        let wl =
+            WorldLight::from_bytes(&chain_bsp(&[(0.0, [3, 255, 255, 255], Some(&gradient(3)))]))
+                .expect("fixture parses");
+        // At a luxel centre the bilinear trace equals the nearest sample.
+        let down = wl.trace([0.0, 0.0, 64.0], [0.0, 0.0, -1.0], 2048.0);
+        assert_eq!(down, Some(wl.sample([0.0, 0.0, 64.0])));
+        assert_eq!(
+            down.unwrap().styles,
+            [3, UNUSED_STYLE_ROW, UNUSED_STYLE_ROW, UNUSED_STYLE_ROW]
+        );
+        // Nothing above the single floor: a clean miss, not black.
+        assert_eq!(wl.trace([0.0, 0.0, 64.0], [0.0, 0.0, 1.0], 2048.0), None);
+        // The floor is caught from below too.
+        assert_eq!(wl.trace([0.0, 0.0, -64.0], [0.0, 0.0, 1.0], 2048.0), down);
+        // The map's style set is the face's own row.
+        assert!(wl.has_lighting());
+        assert_eq!(wl.used_styles(), vec![3]);
+    }
+
+    #[test]
+    fn trace_bilinear_blends_between_luxels() {
+        let wl =
+            WorldLight::from_bytes(&chain_bsp(&[(0.0, [0, 255, 255, 255], Some(&gradient(1)))]))
+                .expect("fixture parses");
+        // Mono texel (x, y) = 10x + y. `s = x + 16`, so x = -8 sits exactly
+        // between luxel 0 and 1 (ds = 8) at y-luxel 1: the grid trace
+        // averages them, the nearest-luxel studio sample picks luxel 1.
+        let b = wl
+            .trace([-8.0, 0.0, 64.0], [0.0, 0.0, -1.0], 2048.0)
+            .expect("hit");
+        let n = wl.sample([-8.0, 0.0, 64.0]);
+        assert!(approx(b.samples[0][0], 6.0 / 255.0), "{:?}", b.samples[0]);
+        assert!(approx(n.samples[0][0], 11.0 / 255.0), "{:?}", n.samples[0]);
     }
 
     #[test]

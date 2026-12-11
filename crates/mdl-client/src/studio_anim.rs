@@ -46,7 +46,7 @@
 use std::collections::{HashMap, HashSet};
 
 use deerpunk_engine_sdk::engine::components::{
-    AnimLoopMode, AnimationPlayer, MeshGroup, MultiMesh3D, SkinnedMesh3D, TransformComponent,
+    AnimLoopMode, AnimationPlayer, MeshGroup, MultiMesh3D, SkinnedMesh3D,
 };
 use deerpunk_engine_sdk::engine::material::{MaterialHandle, MeshUniformAux};
 use deerpunk_engine_sdk::engine::resource::mesh::Mesh;
@@ -56,7 +56,6 @@ use glam::Mat4;
 use gold_mdl_common::components::StudioAnim;
 use gold_mdl_common::STUDIO_NF_ADDITIVE;
 
-use crate::studio_light::StudioLight;
 use crate::visual::StudioVisual;
 use crate::yaw::{LookJoint, TwistJoint, YawBones};
 
@@ -1272,7 +1271,7 @@ impl AnimState {
 pub fn ensure_entity(
     api: &EngineApi,
     anim: &mut AnimState,
-    light: &mut StudioLight,
+    aux: u32,
     tex_uploaded: &mut HashSet<String>,
     e: EntityId,
     path: &str,
@@ -1288,12 +1287,9 @@ pub fn ensure_entity(
         AnimationPlayer::index(),
         MeshUniformAux::index(),
     );
-    // Probe light at the entity position: packed aux for
-    // `MeshUniform.material_data.y` on the multimesh carrier rows.
-    let aux = match w.get::<TransformComponent>(e, TransformComponent::index()) {
-        Some(xf) => light.aux_at(e, xf.position.to_array()),
-        None => 0,
-    };
+    // Baked probe light at the entity position, already packed by the caller
+    // (Light Grid first, BSP probe fallback) for `MeshUniform.material_data.y`
+    // on the multimesh carrier rows — so the grid sample never double-applies.
     let key: ModelKey = (path.to_owned(), player_frame);
     if let Some(entry) = anim.entries.get_mut(&e) {
         if entry.key == key {
