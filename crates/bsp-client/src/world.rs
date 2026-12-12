@@ -8,7 +8,6 @@ use deerpunk_engine_sdk::engine::components::{Mesh3D, TransformComponent};
 use deerpunk_engine_sdk::engine::material::{DrawMaterial, MaterialHandle};
 use deerpunk_engine_sdk::engine::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
-use glam::{Quat, Vec3};
 use gold_bsp_common::components::BspModel;
 use gold_bsp_common::{BrushStyle, WorldVisual};
 
@@ -184,6 +183,7 @@ pub fn spawn_brush_children(
     // entities already fully covered cost the walk and nothing else.
     for (e, index) in indexed {
         let kids = children.entry(e).or_default();
+        // BSP vertices are already model-local. Only the parent applies origin.
         let mut covered = kids.len();
         for g in groups.iter().filter(|g| g.model == index) {
             if covered > 0 {
@@ -194,11 +194,7 @@ pub fn spawn_brush_children(
             w.set(
                 child,
                 TransformComponent::index(),
-                TransformComponent {
-                    position: Vec3::ZERO,
-                    rotation: Quat::IDENTITY,
-                    scale: Vec3::ONE,
-                },
+                TransformComponent::default(),
             );
             w.set(
                 child,

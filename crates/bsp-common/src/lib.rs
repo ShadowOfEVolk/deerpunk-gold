@@ -49,7 +49,9 @@ pub use materials::{
     SURFACE_WOOD,
 };
 pub use mesh::{map_trimesh, model_mesh, world_mesh};
-pub use shapes::{attach_brush_collider, generate_shapes, BrushShapes};
+pub use shapes::{
+    attach_brush_collider, generate_shapes, BrushBody, BrushShapes,
+};
 pub use surfaces::Surfaces;
 pub use visual::{world_visual, TexGroup, WorldVisual, LIGHTMAP_MAX_MIPS};
 pub use world_light::{LightProbe, WorldLight};

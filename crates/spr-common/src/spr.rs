@@ -27,6 +27,21 @@ pub struct SprFrame {
     pub origin: [i32; 2],
 }
 
+/// Number of frames in a `.spr` (`numframes`, header offset 28). Grouped
+/// frames count as one group each. Cheap: header only, no frame decode.
+pub fn spr_frame_count(data: &[u8]) -> Result<usize, String> {
+    if data.len() < 40 {
+        return Err(format!("file too small for dsprite header: {}", data.len()));
+    }
+    if &data[0..4] != IDENT {
+        return Err(format!(
+            "bad ident {:?} (expected \"IDSP\")",
+            String::from_utf8_lossy(&data[0..4])
+        ));
+    }
+    Ok(u32::from_le_bytes(data[28..32].try_into().unwrap()) as usize)
+}
+
 /// Read frame `frame` of a `.spr`. Grouped frames (`group != 0`) and unknown
 /// versions are unsupported — an error.
 pub fn parse_spr_frame(data: &[u8], frame: usize) -> Result<SprFrame, String> {

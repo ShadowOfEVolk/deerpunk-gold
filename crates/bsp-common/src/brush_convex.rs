@@ -52,7 +52,7 @@ pub enum BrushConvex {
     /// Axis-aligned box (`mins`/`maxs` world corners; half extents > 0 by
     /// construction — degenerate boxes are skipped by the generator).
     AxisBox { mins: [f32; 3], maxs: [f32; 3] },
-    /// General convex polyhedron as a world-baked vertex cloud (the physics
+    /// General convex polyhedron as a model-local vertex cloud (the physics
     /// backend builds the hull, like the old stack's `convex_hull`).
     Hull { vertices: Vec<[f32; 3]> },
 }

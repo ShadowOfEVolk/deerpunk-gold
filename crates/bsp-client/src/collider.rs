@@ -7,14 +7,22 @@ use std::path::Path;
 
 use deerpunk_engine_sdk::client_world::ClientWorldApi;
 use deerpunk_engine_sdk::engine::components::TransformComponent;
-use deerpunk_engine_sdk::engine::physics::{abi::Collider, categories, PhysCollider};
+use deerpunk_engine_sdk::engine::physics::{
+    abi::{Collider, BODY_TYPE_KINEMATIC},
+    categories, PhysCollider,
+};
+use deerpunk_engine_sdk::engine::physics::RigidBody;
 use deerpunk_engine_sdk::physics::ColliderPart;
 use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
+use glam::Vec3;
 use gold_bsp_common::components::BspModel;
-use gold_bsp_common::{generate_shapes, map_brush_convexes_by_model};
+use gold_bsp_common::{
+    generate_shapes, map_brush_convexes_by_model, BrushBody,
+};
 
 /// One BSP model's registered shape handles + parts descriptors, shared by
-/// every entity of that model (worldspawn = key `0`); built once per map.
+/// every static entity of that model (worldspawn = key `0`); built once per
+/// map. Movable brushes use the same model-local shapes as static ones.
 struct ModelShapes {
     shapes: Vec<u32>,
     parts: Vec<ColliderPart>,
@@ -30,7 +38,7 @@ pub struct MapColliderState {
     models: Option<HashMap<u32, ModelShapes>>,
     /// Worldspawn (model 0) collider: entity + its parts handle.
     worldspawn: Option<(EntityId, u32)>,
-    /// Brush entity (`BspModel{index>0}`) → its parts handle.
+    /// Brush entity (`BspModel{index>0}`) → its own collider handles.
     entities: HashMap<EntityId, u32>,
     /// The one parse attempt per map is spent (built or failed); reset by
     /// `release_map_colliders`.
@@ -63,6 +71,7 @@ fn attach_brush_collider(
     world: &ClientWorldApi,
     entity: EntityId,
     parts: &[ColliderPart],
+    body: BrushBody,
 ) -> Option<u32> {
     let handle = api.physics.create_parts(parts);
     if handle == 0 {
@@ -80,11 +89,25 @@ fn attach_brush_collider(
     // intersects no query filter (interaction rule is memberships ∩ filter on
     // both sides), so capsule casts would never see it. Engine static
     // colliders use TERRAIN.
-    world.set(
-        entity,
-        PhysCollider::index(),
-        Collider::static_parts(handle, categories::TERRAIN, 0xFFFF),
-    );
+    let mut collider = Collider::static_parts(handle, categories::TERRAIN, 0xFFFF);
+    if body == BrushBody::Kinematic {
+        // Kinematic: the replicated entity transform is the pose and the
+        // backend teleports the body to it each tick.
+        collider.body_type = BODY_TYPE_KINEMATIC;
+        world.set(
+            entity,
+            RigidBody::index(),
+            RigidBody {
+                body_type: BODY_TYPE_KINEMATIC,
+                gravity_scale: 0.0,
+                linear_damping: 0.0,
+                angular_damping: 0.0,
+                ccd_enabled: 0,
+                can_sleep: 0,
+            },
+        );
+    }
+    world.set(entity, PhysCollider::index(), collider);
     Some(handle)
 }
 
@@ -127,16 +150,16 @@ pub fn ensure_map_colliders(
         let degenerate = by_model.values().all(|volumes| volumes.is_empty());
         let mut models = HashMap::with_capacity(by_model.len());
         if degenerate {
-            match generate_shapes(api, &[], bsp_path) {
-                Some(shapes) => {
-                    models.insert(
-                        0,
-                        ModelShapes {
-                            shapes: shapes.shapes,
-                            parts: shapes.parts,
-                        },
-                    );
-                }
+                match generate_shapes(api, &[], bsp_path) {
+                    Some(shapes) => {
+                        models.insert(
+                            0,
+                            ModelShapes {
+                                shapes: shapes.shapes,
+                                parts: shapes.parts,
+                            },
+                        );
+                    }
                 None => return,
             }
         } else {
@@ -172,9 +195,13 @@ pub fn ensure_map_colliders(
     if state.worldspawn.is_none() {
         if let Some(entity) = worldspawn_entity {
             if let Some(model) = state.models.as_ref().and_then(|m| m.get(&0)) {
-                if let Some(parts) =
-                    attach_brush_collider(api, &api.client_world, entity, &model.parts)
-                {
+                if let Some(parts) = attach_brush_collider(
+                    api,
+                    &api.client_world,
+                    entity,
+                    &model.parts,
+                    BrushBody::Static,
+                ) {
                     log::info!(
                         "[gold-bsp] map collider: {} parts (worldspawn {entity:#x})",
                         model.parts.len()
@@ -204,19 +231,13 @@ pub fn ensure_map_colliders(
     // handles survive until release.
     if !state.entities.is_empty() {
         let alive: HashSet<EntityId> = indexed.iter().map(|(e, _)| *e).collect();
-        let gone: Vec<EntityId> = state
-            .entities
-            .keys()
-            .copied()
-            .filter(|e| !alive.contains(e))
-            .collect();
-        for e in gone {
-            if let Some(parts) = state.entities.remove(&e) {
-                if parts != 0 {
-                    api.physics.destroy_parts(parts);
-                }
+        state.entities.retain(|entity, collider| {
+            if alive.contains(entity) {
+                return true;
             }
-        }
+            api.physics.destroy_parts(*collider);
+            false
+        });
     }
 
     for (entity, index) in indexed {
@@ -231,7 +252,15 @@ pub fn ensure_map_colliders(
         let Some(model) = state.models.as_ref().and_then(|m| m.get(&index)) else {
             continue;
         };
-        if let Some(parts) = attach_brush_collider(api, world, entity, &model.parts) {
+        let body = if world
+            .get::<TransformComponent>(entity, TransformComponent::index())
+            .is_some_and(|tf| tf.position != Vec3::ZERO)
+        {
+            BrushBody::Kinematic
+        } else {
+            BrushBody::Static
+        };
+        if let Some(parts) = attach_brush_collider(api, world, entity, &model.parts, body) {
             state.entities.insert(entity, parts);
         }
     }
@@ -247,9 +276,7 @@ pub fn release_map_colliders(api: &EngineApi, state: &mut MapColliderState) {
         }
     }
     for (_, parts) in state.entities.drain() {
-        if parts != 0 {
-            api.physics.destroy_parts(parts);
-        }
+        api.physics.destroy_parts(parts);
     }
     if let Some(models) = state.models.take() {
         for model in models.into_values() {
