@@ -410,8 +410,8 @@ fn angle_quaternion(angles: [f32; 3]) -> [f32; 4] {
     let (sr, cr) = (angles[0] * 0.5).sin_cos();
     [
         sr * cp * cy - cr * sp * sy, // x
-        cr * sp * cy - sr * cp * sy, // y
-        cr * cp * sy + sr * sp * cy, // z
+        cr * sp * cy + sr * cp * sy, // y
+        cr * cp * sy - sr * sp * cy, // z
         cr * cp * cy + sr * sp * sy, // w
     ]
 }
@@ -1211,16 +1211,24 @@ mod tests {
             mdl[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         for (offset, value) in [
+            (bone_start + 76, std::f32::consts::FRAC_PI_2),
+            (bone_start + 80, std::f32::consts::FRAC_PI_4),
             (bone_start + 84, std::f32::consts::FRAC_PI_2),
             (bone_start + BONE_SIZE + 64, 2.0),
-            (attachment_start + 40, 1.0),
+            (attachment_start + 44, 1.0),
         ] {
             mdl[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
 
         let attachment = read_attachment(&mdl, 0).unwrap().unwrap();
-        let [x, y, z] = attachment.static_model_position();
-        assert!((x + 3.0).abs() < 1e-5 && y.abs() < 1e-5 && z == 0.0);
+        // Hamilton product q_z(90°) * q_y(45°) * q_x(90°).
+        let (s, c) = (std::f32::consts::FRAC_PI_4 * 0.5).sin_cos();
+        let a = (c - s) * 0.5;
+        let b = (c + s) * 0.5;
+        let [x, y, z] = transform_point(&quaternion_matrix([a, b, a, b]), [2.0, 1.0, 0.0]);
+        for (actual, expected) in attachment.static_model_position().into_iter().zip([-y, x, z]) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
         assert_eq!(read_attachment(&mdl, 1).unwrap(), None);
 
         let parent = bone_start + BONE_SIZE + 32;
