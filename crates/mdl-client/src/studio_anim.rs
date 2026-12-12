@@ -52,12 +52,16 @@ use deerpunk_engine_sdk::engine::material::{MaterialHandle, MeshUniformAux};
 use deerpunk_engine_sdk::engine::resource::mesh::Mesh;
 use deerpunk_engine_sdk::engine::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
-use glam::Mat4;
+use glam::{Mat3, Mat4, Quat, Vec3};
 use gold_mdl_common::components::StudioAnim;
 use gold_mdl_common::STUDIO_NF_ADDITIVE;
 
 use crate::visual::StudioVisual;
 use crate::yaw::{LookJoint, TwistJoint, YawBones};
+
+#[path = "socket.rs"]
+mod socket;
+use socket::Socket;
 
 /// Skinned variant of the studio shader (gamedir `shaders/studio_skinned.wgsl`):
 /// the same LightDemo light (baked + clustered point) as `studio.wgsl`, but
@@ -1038,6 +1042,7 @@ struct ModelAnim {
     head_neck: Option<(u32, u32)>,
     /// Torso twist chain + look pair ([`YawBones`]). `None` — not a biped.
     yaw: Option<YawBones>,
+    socket: Option<Socket>,
     /// "Upper body" mask (subtree of "Bip01 Spine": spine chain, arms, neck,
     /// head) for the aim overlay of layers. `None` — no spine (not a biped).
     upper_mask: Option<[u64; 4]>,
@@ -1070,6 +1075,7 @@ struct AnimEntry {
 
 /// Skinned-path cache; owned by the caller.
 pub struct AnimState {
+    socket_joint: Option<&'static str>,
     models: HashMap<ModelKey, ModelAnim>,
     entries: HashMap<EntityId, AnimEntry>,
     /// Models already warned about an out-of-range sequence.
@@ -1079,6 +1085,7 @@ pub struct AnimState {
 impl Default for AnimState {
     fn default() -> Self {
         Self {
+            socket_joint: None,
             models: HashMap::new(),
             entries: HashMap::new(),
             warned_sequence: HashSet::new(),
@@ -1120,6 +1127,22 @@ fn destroy_entry(api: &EngineApi, models: &mut HashMap<ModelKey, ModelAnim>, ent
 }
 
 impl AnimState {
+    /// Retain the ancestry and clip keys of one named joint for CPU attachment sampling.
+    pub fn with_socket(joint: &'static str) -> Self {
+        Self { socket_joint: Some(joint), ..Self::default() }
+    }
+
+    /// Model-local pose at the current palette clocks. Call before changing
+    /// the player's clip/layers/overrides for the next animation tick.
+    pub fn socket_pose(&self, api: &EngineApi, entity: EntityId) -> Option<(Vec3, Quat)> {
+        let entry = self.entries.get(&entity)?;
+        let socket = self.models.get(&entry.key)?.socket.as_ref()?;
+        let world = &api.client_world;
+        let player = world.get(entity, AnimationPlayer::index())?;
+        let overrides = world.get(entity, deerpunk_engine_sdk::engine::components::PoseOverride::index());
+        socket.pose(&player, overrides.as_ref())
+    }
+
     /// Number of built models in the cache — signals the loading screen that
     /// this frame's studio pass loaded nothing new (the "MODELS" marker).
     pub fn models_loaded(&self) -> usize {
@@ -1508,7 +1531,7 @@ fn ensure_model<'a>(
 ) -> Option<&'a mut ModelAnim> {
     let key: ModelKey = (path.to_owned(), player_frame);
     if !anim.models.contains_key(&key) {
-        match build_model(api, path, player_frame) {
+        match build_model(api, path, player_frame, anim.socket_joint) {
             Ok(model) => {
                 anim.models.insert(key.clone(), model);
             }
@@ -1533,6 +1556,7 @@ fn ensure_model<'a>(
                         data: Vec::new(),
                         head_neck: None,
                         yaw: None,
+                        socket: None,
                         upper_mask: None,
                         visual: None,
                         refs: 0,
@@ -1775,7 +1799,12 @@ fn is_fp_hidden_part(name: &str) -> bool {
 /// Build the resources of one model: skeleton (parents + rest-pose SoA),
 /// inverse-bind palette, clips per sequence. The visual (ONE per model) is
 /// built lazily in [`build_model_visual`].
-fn build_model(api: &EngineApi, path: &str, player_frame: bool) -> Result<ModelAnim, String> {
+fn build_model(
+    api: &EngineApi,
+    path: &str,
+    player_frame: bool,
+    socket_joint: Option<&str>,
+) -> Result<ModelAnim, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read: {e}"))?;
     let label = std::path::Path::new(path)
         .file_name()
@@ -1857,14 +1886,18 @@ fn build_model(api: &EngineApi, path: &str, player_frame: bool) -> Result<ModelA
     // --- clips for ALL sequences: clip index = sequence index 1:1,
     // AnimationPlayer holds 255 (u8 index), models with a larger table are
     // cut by parse ---------------------------------------------------------
+    let mut socket = socket_joint.and_then(|name| Socket::new(&mdl.bones, name));
     let mut clips = Vec::with_capacity(mdl.sequences.len());
     for (i, seq) in mdl.sequences.iter().enumerate() {
         let built = build_clip_keys(&mdl, &bytes, i).and_then(|(duration, track_count, keys)| {
             let handle = api.anim.animation_build(duration, track_count, &keys);
-            (handle != 0).then_some(handle)
+            (handle != 0).then_some((handle, duration, keys))
         });
+        if let Some(socket) = &mut socket {
+            socket.push_clip(seq.fps, built.as_ref().map(|(_, duration, keys)| (*duration, keys.as_slice())));
+        }
         match built {
-            Some(handle) => clips.push((handle, seq.looping)),
+            Some((handle, _, _)) => clips.push((handle, seq.looping)),
             None => {
                 log::error!(
                     "[gold-mdl] studio anim '{path}': clip for sequence {i} \
@@ -1890,9 +1923,36 @@ fn build_model(api: &EngineApi, path: &str, player_frame: bool) -> Result<ModelA
         data: bytes,
         head_neck,
         yaw,
+        socket,
         upper_mask,
         visual: None,
         refs: 0,
+    })
+}
+
+/// Authored attachment offset and its pose in the baked static-mesh basis.
+pub struct StaticAttachment {
+    pub bone: String,
+    pub origin: Vec3,
+    pub position: Vec3,
+    pub rotation: Quat,
+}
+
+pub fn static_attachment(path: &str, index: usize) -> Result<StaticAttachment, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let attachment = gold_mdl_common::read_attachment(&bytes, index)?
+        .ok_or_else(|| format!("missing attachment {index}"))?;
+    let mdl = parse_mdl_anim(&bytes, path)?;
+    let bone = &mdl.bones[attachment.bone];
+    let m = bone.world;
+    let rotation = Quat::from_mat3(&Mat3::from_cols_array(&[
+        m[0][0], m[1][0], m[2][0], m[0][1], m[1][1], m[2][1], m[0][2], m[1][2], m[2][2],
+    ]));
+    Ok(StaticAttachment {
+        bone: bone.name.clone(),
+        origin: Vec3::from_array(attachment.origin),
+        position: Vec3::from_array(attachment.static_model_position()),
+        rotation: Quat::from_array(RZ90_QUAT) * rotation,
     })
 }
 

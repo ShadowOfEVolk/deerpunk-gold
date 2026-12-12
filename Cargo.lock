@@ -853,6 +853,7 @@ dependencies = [
  "deerpunk-sdk-common",
  "gold-spr-common",
  "log",
+ "serde_json",
 ]
 
 [[package]]

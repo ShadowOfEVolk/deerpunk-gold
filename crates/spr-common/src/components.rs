@@ -10,9 +10,8 @@
 //! `frame` is the frame index of the sprite sheet (0 = first); changing the
 //! frame changes the texture URI, and frame animation is gameplay (Lua)
 //! writing the field.
-//! Sprite size is the entity's scale (`TransformComponent.scale`, quad
-//! ±0.5 × scale); legacy drew the sprite at the frame's pixel size — content
-//! sets scale to the frame size in units.
+//! By default the entity scale gives the quad's world size. Native sizing uses
+//! the frame's pixel extents and pivot, with entity scale as a multiplier.
 
 use deerpunk_engine_sdk::{game_component, PrefabFromValue};
 use gold_mdl_common::components::MODEL_PATH_MAX;
@@ -28,6 +27,9 @@ pub struct GoldSprite {
     /// Frame index in the `.spr` (sprite sheet); 0 = first.
     #[layout(prefab, replicate(cold), save)]
     pub frame: u32,
+    /// Use GoldSrc frame geometry; the entity scale is units per pixel.
+    #[layout(prefab, replicate(cold), save)]
+    pub native_size: bool,
 }
 
 // `Default` cannot be derived for `[u8; 64]` — same as `StudioModel`.
@@ -36,6 +38,7 @@ impl Default for GoldSprite {
         Self {
             model: [0; MODEL_PATH_MAX],
             frame: 0,
+            native_size: false,
         }
     }
 }
@@ -77,6 +80,7 @@ impl PrefabFromValue for GoldSprite {
             .unwrap_or("");
         let mut this = Self::from_name(model);
         this.frame = value.get("frame").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        this.native_size = value.get("native_size").and_then(Value::as_bool).unwrap_or(false);
         this
     }
 }

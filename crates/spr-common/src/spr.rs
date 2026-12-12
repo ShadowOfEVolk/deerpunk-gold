@@ -73,6 +73,47 @@ fn parse_spr_metadata(data: &[u8]) -> Result<SprMetadata, String> {
     })
 }
 
+/// Pixel extents relative to the sprite's authored origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SprGeometry {
+    pub origin: [i32; 2],
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Read the frame extents without decoding any pixels.
+pub fn spr_frame_geometry(data: &[u8]) -> Result<Vec<SprGeometry>, String> {
+    let header = parse_spr_metadata(data)?;
+    let (mut frames, _) = sprite_frames(data)?;
+    (0..header.frame_count)
+        .map(|_| take_frame(&mut frames).map(|(geometry, _)| geometry))
+        .collect()
+}
+
+fn sprite_frames(data: &[u8]) -> Result<(&[u8], &[u8]), String> {
+    let mut frames = &data[HEADER_LEN..];
+    let colors = u16::from_le_bytes(take(&mut frames, 2)?.try_into().unwrap()) as usize;
+    let palette = take(&mut frames, colors * 3)?;
+    Ok((frames, palette))
+}
+
+fn take_frame<'a>(frames: &mut &'a [u8]) -> Result<(SprGeometry, &'a [u8]), String> {
+    let group = u32::from_le_bytes(take(frames, 4)?.try_into().unwrap());
+    if group != 0 {
+        return Err("grouped sprite frames are not supported".into());
+    }
+    let origin = [
+        i32::from_le_bytes(take(frames, 4)?.try_into().unwrap()),
+        i32::from_le_bytes(take(frames, 4)?.try_into().unwrap()),
+    ];
+    let width = u32::from_le_bytes(take(frames, 4)?.try_into().unwrap());
+    let height = u32::from_le_bytes(take(frames, 4)?.try_into().unwrap());
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or("sprite frame dimensions overflow")?;
+    Ok((SprGeometry { origin, width, height }, take(frames, pixels)?))
+}
+
 /// Read frame `frame` of a `.spr`. Grouped frames (`group != 0`) and unknown
 /// versions are unsupported — an error.
 pub fn parse_spr_frame(data: &[u8], frame: usize) -> Result<SprFrame, String> {
@@ -83,48 +124,18 @@ pub fn parse_spr_frame(data: &[u8], frame: usize) -> Result<SprFrame, String> {
         ));
     }
 
-    // Palette: u16 count + RGB * count.
-    let p = &mut &data[HEADER_LEN..];
-    let pal_count = u16::from_le_bytes(take(p, 2)?.try_into().unwrap()) as usize;
-    let pal = take(p, pal_count * 3)?;
-
-    // Walk frames up to the requested one: singles are decoded, groups skipped
-    // (not needed yet).
-    let mut cur = 0usize;
-    while cur <= frame {
-        let group = u32::from_le_bytes(take(p, 4)?.try_into().unwrap());
-        if group != 0 {
-            return Err("grouped sprite frames are not supported".into());
-        }
-        // FRAME_SINGLE: origin [i32; 2], w, h (u32), pixels.
-        let origin = [
-            i32::from_le_bytes(take(p, 4)?.try_into().unwrap()),
-            i32::from_le_bytes(take(p, 4)?.try_into().unwrap()),
-        ];
-        let w = u32::from_le_bytes(take(p, 4)?.try_into().unwrap());
-        let h = u32::from_le_bytes(take(p, 4)?.try_into().unwrap());
-        let idx = take(p, (w * h) as usize)?;
-        if cur == frame {
-            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-            for &i in idx {
-                let (r, g, b) = (
-                    pal[i as usize * 3],
-                    pal[i as usize * 3 + 1],
-                    pal[i as usize * 3 + 2],
-                );
-                let a = if i == TRANSPARENT_INDEX { 0 } else { 255 };
-                rgba.extend_from_slice(&[r, g, b, a]);
-            }
-            return Ok(SprFrame {
-                rgba,
-                width: w,
-                height: h,
-                origin,
-            });
-        }
-        cur += 1;
+    let (mut frames, palette) = sprite_frames(data)?;
+    for _ in 0..frame {
+        take_frame(&mut frames)?;
     }
-    unreachable!()
+    let (SprGeometry { origin, width, height }, pixels) = take_frame(&mut frames)?;
+    let mut rgba = Vec::with_capacity(pixels.len() * 4);
+    for &i in pixels {
+        let rgb = &palette[i as usize * 3..][..3];
+        rgba.extend_from_slice(rgb);
+        rgba.push(if i == TRANSPARENT_INDEX { 0 } else { 255 });
+    }
+    Ok(SprFrame { rgba, width, height, origin })
 }
 
 fn take<'a>(p: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {

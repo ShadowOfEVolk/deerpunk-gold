@@ -7,26 +7,27 @@
 //! All state lives in the caller-owned [`GoldSpriteState`]; this crate holds
 //! no globals.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 
-use deerpunk_engine_sdk::engine::components::Sprite3D;
+use deerpunk_engine_sdk::engine::components::{Mesh3D, Sprite3D, TransformComponent};
+use deerpunk_engine_sdk::engine::material::{DrawMaterial, MaterialHandle};
+use deerpunk_engine_sdk::engine::resource::mesh::Mesh;
+use deerpunk_engine_sdk::engine::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
 use gold_spr_common::components::GoldSprite;
-use gold_spr_common::spr::{read_spr_metadata, SprMetadata};
+use gold_spr_common::spr::{read_spr_metadata, spr_frame_geometry, SprGeometry, SprMetadata};
 
-/// Caller-owned bookkeeping for [`ensure`]: the last `Sprite3D` URI pushed
-/// per entity (change detection) and the scene epoch of the last pass
-/// (flush → cache reset). The caller stores it wherever it wants.
+/// Caller-owned sprite resources and native-sized visual children.
 #[derive(Default)]
 pub struct GoldSpriteState {
-    /// Last `Sprite3D` URI on each `GoldSprite` entity (rewriting the
-    /// component triggers the engine's materialization).
-    pub pushed: HashMap<EntityId, String>,
-    /// Scene epoch at the last pass: a flush resets the cache.
-    pub epoch: u64,
+    epoch: u64,
     metadata: HashMap<String, Option<SprMetadata>>,
+    geometry: HashMap<String, Vec<SprGeometry>>,
+    meshes: HashMap<SprGeometry, (MeshHandle, f32)>,
+    materials: HashMap<String, HashMap<u32, MaterialHandle>>,
+    children: HashMap<EntityId, EntityId>,
 }
 
 impl GoldSpriteState {
@@ -67,66 +68,150 @@ pub fn sprite_uri(model: &str, frame: u32) -> Option<String> {
     })
 }
 
-/// Per-frame ensure: keeps a `Sprite3D` on every entity with `GoldSprite`.
-/// Call it next to the studio drain in `client_pre_render`.
-pub fn ensure(api: &EngineApi, st: &mut GoldSpriteState) {
-    let gold_id = GoldSprite::index();
-    let w = &api.client_world;
-
-    // A scene flush (disconnect/reconnect) drops every entity and the epoch:
-    // the pushed URIs are dead — reset. The textures themselves survive the
-    // flush in the engine's resource pool (reused by URI).
+/// Drain the caller's GoldSprite observer notifications; no world query.
+pub fn ensure(api: &EngineApi, st: &mut GoldSpriteState, dirty: &[EntityId]) {
     let epoch = api.scene.epoch();
-    if epoch != st.epoch {
-        st.epoch = epoch;
-        st.pushed.clear();
-        st.metadata.clear();
+    if st.epoch != epoch {
+        *st = GoldSpriteState { epoch, ..GoldSpriteState::default() };
     }
-
-    let sprite_id = Sprite3D::index();
-
-    let indexed: Vec<(EntityId, String, u32)> = w
-        .query(&[gold_id], &[])
-        .into_iter()
-        .filter_map(|e| {
-            w.get::<GoldSprite>(e, gold_id).map(|c| {
-                let bytes: Vec<u8> = c.model.iter().copied().take_while(|&b| b != 0).collect();
-                (e, String::from_utf8_lossy(&bytes).into_owned(), c.frame)
-            })
-        })
-        .collect();
-
-    // Stream-out/destroy: the engine drops the component with the entity —
-    // clean only the bookkeeping.
-    let alive: HashSet<EntityId> = indexed.iter().map(|&(e, ..)| e).collect();
-    st.pushed.retain(|e, _| alive.contains(e));
-
-    for (e, model, frame) in indexed {
-        match sprite_uri(&model, frame) {
-            // Change detection: URI unchanged since the last frame → do
-            // nothing (writing `Sprite3D` triggers the engine materialization).
-            Some(uri) if st.pushed.get(&e).is_some_and(|u| *u == uri) => {}
-            Some(uri) => {
-                let mut sprite = Sprite3D::with_uri(&uri);
-                sprite.additive = u16::from(st.metadata(&model).is_some_and(|header| header.additive));
-                w.set(e, sprite_id, sprite);
-                st.pushed.insert(e, uri);
-            }
-            // Empty model: there must be no sprite — drop a stale component
-            // (an entity may have arrived with a URI and been zeroed by cold
-            // later).
-            None => {
-                if st.pushed.remove(&e).is_some() {
-                    w.remove(e, sprite_id);
-                }
+    let w = &api.client_world;
+    if !dirty.is_empty() {
+        st.children.retain(|_, child| w.is_alive(*child));
+    }
+    for &entity in dirty {
+        if w.is_alive(entity) {
+            if let Some(gold) = w.get::<GoldSprite>(entity, GoldSprite::index()) {
+                st.set_frame(api, entity, gold, gold.frame);
             }
         }
     }
 }
 
+impl GoldSpriteState {
+    /// Materialize a cold or locally animated frame without rewriting GoldSprite.
+    pub fn set_frame(&mut self, api: &EngineApi, entity: EntityId, gold: GoldSprite, frame: u32) {
+        let world = &api.client_world;
+        let sprite_id = Sprite3D::index();
+        if gold.native_size {
+            if let Some(name) = sprite_name(gold.name()) {
+                self.set_native_frame(api, entity, name, frame);
+                return;
+            }
+        }
+        if let Some(child) = self.children.remove(&entity) {
+            world.destroy(child);
+        }
+        if let Some(uri) = sprite_uri(gold.name(), frame) {
+            let mut sprite = Sprite3D::with_uri(&uri);
+            sprite.additive = u16::from(self.metadata(gold.name()).is_some_and(|header| header.additive));
+            world.set(entity, sprite_id, sprite);
+        } else {
+            world.remove(entity, sprite_id);
+        }
+    }
+
+    fn set_native_frame(&mut self, api: &EngineApi, entity: EntityId, name: &str, frame: u32) {
+        if !self.geometry.contains_key(name) {
+            let geometry = std::fs::read(Path::new("sprites").join(name))
+                .map_err(|error| error.to_string())
+                .and_then(|data| spr_frame_geometry(&data))
+                .unwrap_or_else(|error| {
+                    log::warn!("[gold-spr] '{name}' frame geometry: {error}");
+                    Vec::new()
+                });
+            self.geometry.insert(name.to_owned(), geometry);
+        }
+        let world = &api.client_world;
+        if world.get::<Sprite3D>(entity, Sprite3D::index()).is_some() {
+            world.remove(entity, Sprite3D::index());
+        }
+        let Some(&geometry) = self.geometry[name].get(frame as usize) else {
+            if let Some(child) = self.children.remove(&entity) {
+                world.destroy(child);
+            }
+            return;
+        };
+        let (mesh, radius) = *self.meshes.entry(geometry).or_insert_with(|| {
+            let (quad, radius) = native_quad(geometry);
+            let mesh = api.mesh.create_from_mesh(&quad);
+            if mesh != MeshHandle::INVALID {
+                api.mesh.pin(mesh);
+            }
+            (mesh, radius)
+        });
+        let material = if let Some(&handle) = self.materials.get(name).and_then(|frames| frames.get(&frame)) {
+            handle
+        } else {
+            let additive = self.metadata(name).is_some_and(|header| header.additive);
+            let shader = if additive {
+                "internal://shaders/sprite3d_additive.wgsl"
+            } else {
+                "internal://shaders/sprite3d.wgsl"
+            };
+            let uri = sprite_uri(name, frame).unwrap();
+            let props = serde_json::json!([["_BaseMap", uri]]).to_string();
+            let handle = MaterialHandle(api.materials.create(shader, "", props.as_bytes()));
+            if let Some(frames) = self.materials.get_mut(name) {
+                frames.insert(frame, handle);
+            } else {
+                self.materials.insert(name.to_owned(), HashMap::from([(frame, handle)]));
+            }
+            handle
+        };
+        if mesh == MeshHandle::INVALID || material.0 == 0 {
+            if let Some(child) = self.children.remove(&entity) {
+                world.destroy(child);
+            }
+            return;
+        }
+        let child = *self.children.entry(entity).or_insert_with(|| {
+            // Geometry is in pixels; ChildOf supplies the authored scale exactly once.
+            let child = world.spawn();
+            world.set(child, TransformComponent::index(), TransformComponent::default());
+            world.set_parent(child, Some(entity));
+            child
+        });
+        let mesh_id = Mesh3D::index();
+        if !world.get::<Mesh3D>(child, mesh_id).is_some_and(|draw| draw.mesh == mesh) {
+            world.set(child, mesh_id, Mesh3D::with_handle(mesh).set_local_bounds([-radius; 3], [radius; 3]));
+        }
+        world.set(child, DrawMaterial::index(), DrawMaterial::with_handle(material));
+    }
+}
+
+fn native_quad(geometry: SprGeometry) -> (Mesh, f32) {
+    let mut quad = Mesh::quad();
+    let [left, top] = geometry.origin.map(|value| value as f32);
+    let right = left + geometry.width as f32;
+    let bottom = top - geometry.height as f32;
+    // Culling must enclose the quad in every camera-facing orientation.
+    let radius = left.abs().max(right.abs()).hypot(top.abs().max(bottom.abs()));
+    for ((position, vertex), xy) in quad.positions.iter_mut().zip(quad.vertex_bytes.chunks_exact_mut(32))
+        .zip([[left, top], [right, top], [right, bottom], [left, bottom]])
+    {
+        position[..2].copy_from_slice(&xy);
+        vertex[..4].copy_from_slice(&xy[0].to_le_bytes());
+        vertex[4..8].copy_from_slice(&xy[1].to_le_bytes());
+    }
+    quad.bounds_min = [-radius; 3];
+    quad.bounds_max = [radius; 3];
+    (quad, radius)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::sprite_uri;
+    use super::{native_quad, sprite_uri, SprGeometry};
+
+    #[test]
+    fn native_quad_preserves_rectangular_frame_and_pivot() {
+        let (quad, _) = native_quad(SprGeometry { origin: [-8, 30], width: 24, height: 40 });
+        let mut packed = quad.vertex_bytes.chunks_exact(32).map(|v| [
+            f32::from_le_bytes(v[0..4].try_into().unwrap()) * 0.5,
+            f32::from_le_bytes(v[4..8].try_into().unwrap()) * 0.5,
+        ]);
+        assert_eq!(packed.next(), Some([-4.0, 15.0]));
+        assert_eq!(packed.nth(1), Some([8.0, -5.0]));
+    }
 
     #[test]
     fn uri_resolution() {

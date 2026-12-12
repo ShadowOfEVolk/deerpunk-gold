@@ -44,7 +44,17 @@ impl WadFile {
         WadFile::from_bytes(&data).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// GoldSrc decal WADs can store coverage in the index and ink in palette slot 255.
+    pub fn load_decals(path: &Path) -> Result<WadFile, String> {
+        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse(&data, true).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
     pub fn from_bytes(data: &[u8]) -> Result<WadFile, String> {
+        Self::parse(data, false)
+    }
+
+    fn parse(data: &[u8], decals: bool) -> Result<WadFile, String> {
         if data.len() < 12 || &data[0..4] != b"WAD3" {
             return Err("not a WAD3 file".into());
         }
@@ -74,7 +84,7 @@ impl WadFile {
             }
             let filepos = u32::from_le_bytes(e[0..4].try_into().unwrap()) as usize;
             let name = cstr(&e[16..32]);
-            match decode_miptex(data, filepos, &name, wad.fallback_palette.as_ref()) {
+            match decode_miptex(data, filepos, &name, wad.fallback_palette.as_ref(), decals) {
                 Ok(tex) => {
                     if wad.fallback_palette.is_none() {
                         wad.fallback_palette = decode_palette(data, filepos);
@@ -131,6 +141,7 @@ fn decode_miptex(
     filepos: usize,
     fallback_name: &str,
     fallback_palette: Option<&Vec<[u8; 3]>>,
+    decals: bool,
 ) -> Result<WadTexture, String> {
     let Some(entry) = data.get(filepos..filepos + 40) else {
         return Err("entry out of range".into());
@@ -163,9 +174,17 @@ fn decode_miptex(
     // Premultiplied-alpha convention, keeps filtered edges clean; every
     // other texel stays opaque with its palette RGB.
     let masked = name.starts_with('{');
+    let coverage = decals
+        && palette[..255]
+            .iter()
+            .enumerate()
+            .all(|(i, c)| *c == [i as u8; 3]);
     let mut rgba = Vec::with_capacity(pixels.len() * 4);
     for &idx in pixels {
-        if masked && idx == 255 {
+        if coverage {
+            rgba.extend_from_slice(&palette[255]);
+            rgba.push(idx);
+        } else if masked && idx == 255 {
             rgba.extend_from_slice(&[0, 0, 0, 0]);
         } else {
             let c = palette[idx as usize];
@@ -309,6 +328,27 @@ mod tests {
     }
 
     #[test]
+    fn decal_ramp_uses_last_colour_and_index_coverage_only_for_decals() {
+        let (mut data, offsets) = embedded_lump(&[[0; 3]]);
+        let o = offsets[0];
+        data[o] = b'{';
+        data[o + 40..o + 43].copy_from_slice(&[0, 128, 255]);
+        let pal = o + 127;
+        for i in 0..255 {
+            data[pal + i * 3..pal + i * 3 + 3].fill(i as u8);
+        }
+        data[pal + 765..pal + 768].copy_from_slice(&[97, 0, 0]);
+        let decal = decode_miptex(&data, o, "", None, true).unwrap();
+        assert_eq!(
+            &decal.rgba[..12],
+            &[97, 0, 0, 0, 97, 0, 0, 128, 97, 0, 0, 255]
+        );
+        let wall = decode_miptex(&data, o, "", None, false).unwrap();
+        assert_eq!(&wall.rgba[..4], &[0, 0, 0, 255]);
+        assert_eq!(&wall.rgba[8..12], &[0; 4]);
+    }
+
+    #[test]
     fn bsp_embedded_entries_use_own_offset_and_palette() {
         let colors = [[10, 20, 30], [200, 100, 50], [1, 2, 3]];
         let (lump, offs) = embedded_lump(&colors);
@@ -321,10 +361,7 @@ mod tests {
             // palette color at every texel — distinct entries, distinct data.
             let t = decode_bsp_miptex(&lump, offs[i], None).expect("decode");
             assert_eq!((t.width, t.height), (8, 8));
-            assert!(t
-                .rgba
-                .chunks_exact(4)
-                .all(|p| p == [c[0], c[1], c[2], 255]));
+            assert!(t.rgba.chunks_exact(4).all(|p| p == [c[0], c[1], c[2], 255]));
         }
         assert_eq!(
             entries[colors.len()].as_ref().unwrap().embedded_ofs,
