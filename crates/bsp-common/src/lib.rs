@@ -33,7 +33,7 @@ mod miptex;
 mod records;
 mod surfaces;
 mod visual;
-mod wad;
+pub mod wad;
 
 mod brush_convex;
 mod shapes;
@@ -53,6 +53,7 @@ pub use shapes::{
     attach_brush_collider, generate_shapes, BrushBody, BrushShapes,
 };
 pub use surfaces::Surfaces;
+pub use wad::{WadFile, WadTexture};
 pub use visual::{world_visual, TexGroup, WorldVisual, LIGHTMAP_MAX_MIPS};
 pub use world_light::{LightProbe, WorldLight};
 

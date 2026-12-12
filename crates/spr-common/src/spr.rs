@@ -12,8 +12,12 @@
 //! `Sprite3D.uv_rect` (content picks the region coordinates, pixels are never
 //! cropped).
 
+use std::io::Read;
+
 const IDENT: &[u8; 4] = b"IDSP";
 const VERSION: u32 = 2;
+const HEADER_LEN: usize = 40;
+const SPR_ADDITIVE: u32 = 1;
 /// Palette index that is fully transparent.
 const TRANSPARENT_INDEX: u8 = 255;
 
@@ -27,25 +31,23 @@ pub struct SprFrame {
     pub origin: [i32; 2],
 }
 
-/// Number of frames in a `.spr` (`numframes`, header offset 28). Grouped
-/// frames count as one group each. Cheap: header only, no frame decode.
-pub fn spr_frame_count(data: &[u8]) -> Result<usize, String> {
-    if data.len() < 40 {
-        return Err(format!("file too small for dsprite header: {}", data.len()));
-    }
-    if &data[0..4] != IDENT {
-        return Err(format!(
-            "bad ident {:?} (expected \"IDSP\")",
-            String::from_utf8_lossy(&data[0..4])
-        ));
-    }
-    Ok(u32::from_le_bytes(data[28..32].try_into().unwrap()) as usize)
+/// Render and animation metadata from the GoldSrc v2 sprite header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SprMetadata {
+    /// Grouped frames count as one group each.
+    pub frame_count: u32,
+    pub additive: bool,
 }
 
-/// Read frame `frame` of a `.spr`. Grouped frames (`group != 0`) and unknown
-/// versions are unsupported — an error.
-pub fn parse_spr_frame(data: &[u8], frame: usize) -> Result<SprFrame, String> {
-    if data.len() < 40 {
+/// Read only the fixed-size header, without reading or decoding frame data.
+pub fn read_spr_metadata(mut reader: impl Read) -> Result<SprMetadata, String> {
+    let mut header = [0; HEADER_LEN];
+    reader.read_exact(&mut header).map_err(|e| e.to_string())?;
+    parse_spr_metadata(&header)
+}
+
+fn parse_spr_metadata(data: &[u8]) -> Result<SprMetadata, String> {
+    if data.len() < HEADER_LEN {
         return Err(format!("file too small for dsprite header: {}", data.len()));
     }
     if &data[0..4] != IDENT {
@@ -60,9 +62,21 @@ pub fn parse_spr_frame(data: &[u8], frame: usize) -> Result<SprFrame, String> {
             "unsupported version {version} (expected {VERSION})"
         ));
     }
-    // texFormat@12, boundingradius@16, bounds@20..28, numframes@28, facetype@32,
-    // synctype@36, palette offset 40.
-    let numframes = u32::from_le_bytes(data[28..32].try_into().unwrap()) as usize;
+    let tex_format = u32::from_le_bytes(data[12..16].try_into().unwrap());
+    let frame_count = i32::from_le_bytes(data[28..32].try_into().unwrap());
+    if frame_count <= 0 {
+        return Err(format!("invalid frame count {frame_count}"));
+    }
+    Ok(SprMetadata {
+        frame_count: frame_count as u32,
+        additive: tex_format == SPR_ADDITIVE,
+    })
+}
+
+/// Read frame `frame` of a `.spr`. Grouped frames (`group != 0`) and unknown
+/// versions are unsupported — an error.
+pub fn parse_spr_frame(data: &[u8], frame: usize) -> Result<SprFrame, String> {
+    let numframes = parse_spr_metadata(data)?.frame_count as usize;
     if frame >= numframes {
         return Err(format!(
             "frame {frame} out of range (numframes {numframes})"
@@ -70,7 +84,7 @@ pub fn parse_spr_frame(data: &[u8], frame: usize) -> Result<SprFrame, String> {
     }
 
     // Palette: u16 count + RGB * count.
-    let p = &mut &data[40..];
+    let p = &mut &data[HEADER_LEN..];
     let pal_count = u16::from_le_bytes(take(p, 2)?.try_into().unwrap()) as usize;
     let pal = take(p, pal_count * 3)?;
 
@@ -127,6 +141,38 @@ fn take<'a>(p: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The header of flame.spr: orientation 4, SPR_ADDITIVE, 64×64, 51 frames.
+    const FLAME_HEADER: [u8; HEADER_LEN] = *b"IDSP\x02\0\0\0\x04\0\0\0\x01\0\0\0\
+        \xf3\x04\x35\x42\x40\0\0\0\x40\0\0\0\x33\0\0\0\0\0\0\0\x01\0\0\0";
+
+    #[test]
+    fn reads_goldsrc_texture_format_and_frame_count() {
+        assert_eq!(
+            read_spr_metadata(&FLAME_HEADER[..]).unwrap(),
+            SprMetadata {
+                frame_count: 51,
+                additive: true,
+            }
+        );
+
+        for tex_format in [0_u8, 2, 3] {
+            let mut header = FLAME_HEADER;
+            header[8] = 1;
+            header[12] = tex_format;
+            assert!(!read_spr_metadata(&header[..]).unwrap().additive);
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_sprite_headers() {
+        assert!(read_spr_metadata(&FLAME_HEADER[..HEADER_LEN - 1]).is_err());
+        for (offset, value) in [(0, b'X'), (4, 1), (28, 0), (31, 0xff)] {
+            let mut header = FLAME_HEADER;
+            header[offset] = value;
+            assert!(read_spr_metadata(&header[..]).is_err());
+        }
+    }
 
     /// `cursor.spr` under `$GOLD_GAMEDIR`; `None` when the env var is unset.
     fn cursor_path() -> Option<std::path::PathBuf> {

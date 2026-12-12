@@ -54,14 +54,14 @@ impl BrushShaderKind {
     }
 }
 
-/// Cached brush materials per (miptex texture name, shader variant). Owned by
+/// Cached brush materials per (miptex, shader variant, receiver class). Owned by
 /// the caller (ideally a world-state struct); survives reconnects and is
 /// recreated when the map changes — props carry the map's texture URIs,
 /// lightmap scalars and the renderamt opacity.
 #[derive(Default)]
 pub struct BrushMaterialCache {
     map: Option<String>,
-    mats: HashMap<(String, BrushShaderKind), MaterialHandle>,
+    mats: HashMap<(String, BrushShaderKind, bool), MaterialHandle>,
 }
 
 /// Props JSON of the per-map brush material (`Vec<(String, PropertyValueSer)>`
@@ -106,9 +106,8 @@ pub fn brush_props_json(map: &str, texture: &str, visual: &WorldVisual, opacity:
 /// Create (or reuse) the brush material for one miptex texture of the map.
 /// `None` on failure (texture URI unresolved, shader error) — the caller
 /// drops the map selection so it does not retry every frame.
-/// Materials are created plain: `r_fullbright` is a cvar-bound shader define
-/// (`define=FULLBRIGHT:r_fullbright` in brush.wgsl) — the registry swaps the
-/// compiled variant on toggle, nothing here rebuilds.
+/// The shader define distinguishes BSP submodels from the world receiver
+/// even when they share a texture. `r_fullbright` still resolves by cvar.
 pub fn ensure_brush_material(
     api: &EngineApi,
     cache: &mut BrushMaterialCache,
@@ -117,6 +116,7 @@ pub fn ensure_brush_material(
     visual: &WorldVisual,
     kind: BrushShaderKind,
     opacity: f32,
+    movable: bool,
 ) -> Option<MaterialHandle> {
     if cache.map.as_deref() != Some(map_name) {
         for h in cache.mats.values() {
@@ -125,21 +125,24 @@ pub fn ensure_brush_material(
         cache.mats.clear();
         cache.map = None;
     }
-    if let Some(h) = cache.mats.get(&(texture.to_owned(), kind)) {
+    let key = (texture.to_owned(), kind, movable);
+    if let Some(h) = cache.mats.get(&key) {
         return Some(*h);
     }
     let props = brush_props_json(map_name, texture, visual, opacity);
     let handle = api
         .materials
-        .create(kind.shader_uri(), "", props.as_bytes());
+        .create(
+            kind.shader_uri(),
+            if movable { "MOVABLE_BRUSH" } else { "" },
+            props.as_bytes(),
+        );
     if handle == 0 {
         log::error!("[gold-bsp] brush material create failed for texture '{texture}'");
         return None;
     }
     let first = cache.mats.is_empty();
-    cache
-        .mats
-        .insert((texture.to_owned(), kind), MaterialHandle(handle));
+    cache.mats.insert(key, MaterialHandle(handle));
     if cache.map.is_none() {
         cache.map = Some(map_name.to_owned());
     }

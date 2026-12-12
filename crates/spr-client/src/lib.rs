@@ -2,17 +2,19 @@
 //! the lifecycle hygiene of the studio path — model/frame change rewrites
 //! the URI exactly on the frame of the change, entity stream-out/destroy
 //! cleans the bookkeeping, a scene flush (map change/reconnect) resets the
-//! cache by epoch. The actual rendering (billboard, mesh materialization,
-//! alpha) is the engine's sprite sync on `Sprite3D`.
+//! cache by epoch. The engine's sprite sync handles the actual rendering.
 //!
 //! All state lives in the caller-owned [`GoldSpriteState`]; this crate holds
 //! no globals.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::path::Path;
 
 use deerpunk_engine_sdk::engine::components::Sprite3D;
 use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
 use gold_spr_common::components::GoldSprite;
+use gold_spr_common::spr::{read_spr_metadata, SprMetadata};
 
 /// Caller-owned bookkeeping for [`ensure`]: the last `Sprite3D` URI pushed
 /// per entity (change detection) and the scene epoch of the last pass
@@ -24,6 +26,32 @@ pub struct GoldSpriteState {
     pub pushed: HashMap<EntityId, String>,
     /// Scene epoch at the last pass: a flush resets the cache.
     pub epoch: u64,
+    metadata: HashMap<String, Option<SprMetadata>>,
+}
+
+impl GoldSpriteState {
+    /// Number of frames, or zero if the model is empty, unreadable or invalid.
+    pub fn frame_count(&mut self, model: &str) -> u32 {
+        self.metadata(model).map_or(0, |header| header.frame_count)
+    }
+
+    fn metadata(&mut self, model: &str) -> Option<SprMetadata> {
+        let name = sprite_name(model)?;
+        if let Some(&header) = self.metadata.get(name) {
+            return header;
+        }
+
+        let header = File::open(Path::new("sprites").join(name))
+            .ok()
+            .and_then(|file| read_spr_metadata(file).ok());
+        self.metadata.insert(name.to_owned(), header);
+        header
+    }
+}
+
+fn sprite_name(model: &str) -> Option<&str> {
+    let name = model.strip_prefix("sprites/").unwrap_or(model);
+    (!name.is_empty()).then_some(name)
 }
 
 /// Texture URI for model+frame: the `sprite://` loader resolves the name
@@ -31,10 +59,7 @@ pub struct GoldSpriteState {
 /// (`sprites/star.spr`) — strip the prefix. Frame 0 has no fragment, `#fN`
 /// is a frame of the sprite sheet. Empty model → `None` (no sprite).
 pub fn sprite_uri(model: &str, frame: u32) -> Option<String> {
-    let name = model.strip_prefix("sprites/").unwrap_or(model);
-    if name.is_empty() {
-        return None;
-    }
+    let name = sprite_name(model)?;
     Some(if frame == 0 {
         format!("sprite://{name}")
     } else {
@@ -55,6 +80,7 @@ pub fn ensure(api: &EngineApi, st: &mut GoldSpriteState) {
     if epoch != st.epoch {
         st.epoch = epoch;
         st.pushed.clear();
+        st.metadata.clear();
     }
 
     let sprite_id = Sprite3D::index();
@@ -81,7 +107,9 @@ pub fn ensure(api: &EngineApi, st: &mut GoldSpriteState) {
             // nothing (writing `Sprite3D` triggers the engine materialization).
             Some(uri) if st.pushed.get(&e).is_some_and(|u| *u == uri) => {}
             Some(uri) => {
-                w.set(e, sprite_id, Sprite3D::with_uri(&uri));
+                let mut sprite = Sprite3D::with_uri(&uri);
+                sprite.additive = u16::from(st.metadata(&model).is_some_and(|header| header.additive));
+                w.set(e, sprite_id, sprite);
                 st.pushed.insert(e, uri);
             }
             // Empty model: there must be no sprite — drop a stale component
@@ -114,8 +142,8 @@ mod tests {
         );
         // A name without the prefix also works (short form).
         assert_eq!(
-            sprite_uri("glow.spr", 0).as_deref(),
-            Some("sprite://glow.spr")
+            sprite_uri("star.spr", 0).as_deref(),
+            Some("sprite://star.spr")
         );
         // Empty model — no sprite.
         assert_eq!(sprite_uri("", 0), None);

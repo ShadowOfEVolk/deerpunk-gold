@@ -203,7 +203,10 @@ const HDR_NUM_SKIN_FAMILIES: usize = 196;
 const HDR_SKIN_INDEX: usize = 200;
 const HDR_NUM_BODYPARTS: usize = 204;
 const HDR_BODYPART_INDEX: usize = 208;
+const HDR_NUM_ATTACHMENTS: usize = 212;
+const HDR_ATTACHMENT_INDEX: usize = 216;
 const HEADER_SIZE: usize = 244;
+const ATTACHMENT_SIZE: usize = 88; // name[32] type bone org[3] vectors[3][3]
 
 const BONE_SIZE: usize = 112; // name[32] parent flags ctrl[6] value[6] scale[6]
 const TEXTURE_SIZE: usize = 80; // name[64] flags width height index
@@ -255,6 +258,88 @@ pub fn load(path: impl AsRef<Path>) -> Result<StudioModelData, String> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
     parse(&bytes, &label)
+}
+
+/// Position of one studio attachment in the MDL's coordinate system.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StudioAttachment {
+    pub bone: usize,
+    pub origin: [f32; 3],
+    pub bind_position: [f32; 3],
+}
+
+impl StudioAttachment {
+    /// Bind position in the basis used by the static meshes returned by `load`.
+    pub fn static_model_position(&self) -> [f32; 3] {
+        static_model_basis(self.bind_position)
+    }
+}
+
+/// Read one attachment without decoding animation, meshes or textures.
+/// For animated models, transform `origin` by the sampled model-space pose of `bone`.
+pub fn read_attachment(data: &[u8], index: usize) -> Result<Option<StudioAttachment>, String> {
+    let rd = Rd {
+        data,
+        label: "MDL attachment",
+    };
+    rd.span(0, HEADER_SIZE, "studio header")?;
+    if &data[..4] != b"IDST" || rd.u32(4)? != 10 {
+        return Err(rd.err("expected IDST version 10"));
+    }
+    let count = rd.u32(HDR_NUM_ATTACHMENTS)? as usize;
+    if index >= count {
+        return Ok(None);
+    }
+    let table = rd.span(
+        rd.u32(HDR_ATTACHMENT_INDEX)? as usize,
+        count
+            .checked_mul(ATTACHMENT_SIZE)
+            .ok_or_else(|| rd.err("invalid attachment count"))?,
+        "attachment table",
+    )?;
+    let start = index * ATTACHMENT_SIZE;
+    let bone = u32::from_le_bytes(table[start + 36..start + 40].try_into().unwrap()) as usize;
+    let origin = f32x3(&table[start + 40..start + 52]);
+    let count = rd.u32(HDR_NUM_BONES)? as usize;
+    if bone >= count {
+        return Err(rd.err(format!("attachment {index} names missing bone {bone}")));
+    }
+    let bones = rd.span(
+        rd.u32(HDR_BONE_INDEX)? as usize,
+        count
+            .checked_mul(BONE_SIZE)
+            .ok_or_else(|| rd.err("invalid bone count"))?,
+        "bone array",
+    )?;
+    let mut current = bone;
+    let mut position = origin;
+    loop {
+        let row = &bones[current * BONE_SIZE..][..BONE_SIZE];
+        let parent = i32::from_le_bytes(row[32..36].try_into().unwrap());
+        let [x, y, z] = f32x3(&row[64..76]);
+        let [roll, pitch, yaw] = f32x3(&row[76..88]);
+        position = transform_point(&bone_local_matrix(&[x, y, z, roll, pitch, yaw]), position);
+        if parent == -1 {
+            break;
+        }
+        if parent < 0 || parent as usize >= current {
+            return Err(rd.err(format!("invalid parent {parent} for bone {current}")));
+        }
+        current = parent as usize;
+    }
+    if !position.iter().all(|v| v.is_finite()) {
+        return Err(rd.err(format!("non-finite position for attachment {index}")));
+    }
+    Ok(Some(StudioAttachment {
+        bone,
+        origin,
+        bind_position: position,
+    }))
+}
+
+/// Apply the static model's +90° yaw after its bone pose.
+fn static_model_basis([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [-y, x, z]
 }
 
 struct Rd<'a> {
@@ -747,20 +832,17 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
             }
             let mut positions = Vec::with_capacity(numverts);
             for v in 0..numverts {
-                let [x, y, z] = transform_point(
+                positions.push(static_model_basis(transform_point(
                     &bone_for(vertinfo[v]),
                     f32x3(&vert_data[v * 12..v * 12 + 12]),
-                );
-                // Apply the temporary +90° model yaw after the bone pose.
-                positions.push([-y, x, z]);
+                )));
             }
             let mut normals = Vec::with_capacity(numnorms);
             for n in 0..numnorms {
-                let [x, y, z] = rotate_vector(
+                normals.push(static_model_basis(rotate_vector(
                     &bone_for(norminfo[n]),
                     f32x3(&norm_data[n * 12..n * 12 + 12]),
-                );
-                normals.push([-y, x, z]);
+                )));
             }
             let mesh_span = rd.span(
                 meshindex as usize,
@@ -1110,6 +1192,41 @@ impl StudioTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_inherits_bone_chain_and_rejects_invalid_parent() {
+        let bone_start = HEADER_SIZE;
+        let attachment_start = bone_start + 2 * BONE_SIZE;
+        let mut mdl = [0u8; HEADER_SIZE + 2 * BONE_SIZE + ATTACHMENT_SIZE];
+        mdl[..4].copy_from_slice(b"IDST");
+        for (offset, value) in [
+            (4, 10),
+            (HDR_NUM_BONES, 2),
+            (HDR_BONE_INDEX, bone_start as i32),
+            (HDR_NUM_ATTACHMENTS, 1),
+            (HDR_ATTACHMENT_INDEX, attachment_start as i32),
+            (bone_start + 32, -1),
+            (attachment_start + 36, 1),
+        ] {
+            mdl[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (offset, value) in [
+            (bone_start + 84, std::f32::consts::FRAC_PI_2),
+            (bone_start + BONE_SIZE + 64, 2.0),
+            (attachment_start + 40, 1.0),
+        ] {
+            mdl[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let attachment = read_attachment(&mdl, 0).unwrap().unwrap();
+        let [x, y, z] = attachment.static_model_position();
+        assert!((x + 3.0).abs() < 1e-5 && y.abs() < 1e-5 && z == 0.0);
+        assert_eq!(read_attachment(&mdl, 1).unwrap(), None);
+
+        let parent = bone_start + BONE_SIZE + 32;
+        mdl[parent..parent + 4].copy_from_slice(&1i32.to_le_bytes());
+        assert!(read_attachment(&mdl, 0).is_err());
+    }
 
     /// `models/` under `$GOLD_GAMEDIR`; `None` when the env var is unset.
     fn models_dir() -> Option<std::path::PathBuf> {
