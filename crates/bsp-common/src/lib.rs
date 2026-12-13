@@ -18,6 +18,7 @@
 //! `mesh` / `texture-image`). Every loader call re-reads the file from disk;
 //! the host resource cache dedupes by URI.
 
+pub mod bspx;
 pub mod components;
 pub mod materials;
 pub mod pvs;

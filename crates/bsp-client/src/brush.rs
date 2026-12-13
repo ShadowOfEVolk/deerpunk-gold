@@ -54,10 +54,9 @@ impl BrushShaderKind {
     }
 }
 
-/// Cached brush materials per (miptex, shader variant, receiver class). Owned by
-/// the caller (ideally a world-state struct); survives reconnects and is
-/// recreated when the map changes — props carry the map's texture URIs,
-/// lightmap scalars and the renderamt opacity.
+/// Cached brush materials per (miptex, shader variant, receiver class).
+/// Drop this cache on every client scene flush, including same-map reconnects:
+/// the host reclaims the handles and may reuse their IDs in the next scene.
 #[derive(Default)]
 pub struct BrushMaterialCache {
     map: Option<String>,

@@ -412,6 +412,7 @@ version = "0.1.0"
 dependencies = [
  "deerpunk-engine-common",
  "deerpunk-engine-ffi",
+ "deerpunk-engine-macro",
  "deerpunk-engine-network",
  "glam 0.33.12",
 ]
@@ -450,6 +451,15 @@ dependencies = [
 [[package]]
 name = "deerpunk-engine-ffi"
 version = "0.1.0"
+
+[[package]]
+name = "deerpunk-engine-macro"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "deerpunk-engine-network"

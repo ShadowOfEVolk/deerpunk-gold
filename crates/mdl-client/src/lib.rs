@@ -8,7 +8,7 @@ pub mod studio_light;
 pub mod visual;
 pub mod yaw;
 
-pub use studio_anim::{ensure_entity, sync_sequences, AnimState, MdlSeq};
+pub use studio_anim::{ensure_entity, sync_sequences, AnimState, MdlSeq, PosedBone};
 pub use studio_light::{
     lit_level, pack_baked_rgb, style_values, StudioLight, LIT_EMISSION, LIT_LEVELS,
 };

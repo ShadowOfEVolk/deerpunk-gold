@@ -135,6 +135,18 @@ struct MdlBone {
     world: Matrix3x4,
 }
 
+/// One bone of a CPU-sampled skeleton pose: topology + clip-local transform.
+pub struct PosedBone {
+    /// Bone name from the file (match case-insensitively).
+    pub name: String,
+    /// Parent bone index, `-1` = root.
+    pub parent: i16,
+    /// Local translation in the parent's frame at the sampled clip time.
+    pub pos: [f32; 3],
+    /// Local rotation (x, y, z, w Hamilton) in the parent's frame.
+    pub quat: [f32; 4],
+}
+
 /// One studio sequence, as parsed for the skinned path.
 pub struct MdlSeq {
     /// Sequence label (for logs; the 0/1/4 mapping is by index, not label).
@@ -1199,6 +1211,30 @@ impl AnimState {
         posed_look_joints_at(&model.mdl, &model.data, clip as usize, frame)
     }
 
+    /// Full skeleton pose for CPU consumers: per-bone topology + the clip-local
+    /// (pos, quat) at `(clip, time)`, sampled from the raw .mdl exactly as the
+    /// engine palette is (`root_canon` applied; the engine interpolates between
+    /// the same integer keys, so this is the pose at the nearest key frame).
+    /// `None` — no entry / bad sequence.
+    pub fn posed_skeleton(&self, e: EntityId, clip: u8, time: f32) -> Option<Vec<PosedBone>> {
+        let key = &self.entries.get(&e)?.key;
+        let model = self.models.get(key)?;
+        let s = model.mdl.sequences.get(clip as usize)?;
+        if !(s.fps > 0.0) {
+            return None;
+        }
+        let frame = ((time.max(0.0) * s.fps) as u32).min(s.numframes.saturating_sub(1));
+        let locals = posed_locals_at(&model.mdl, &model.data, clip as usize, frame);
+        Some(
+            model.mdl.bones.iter().enumerate().map(|(i, bone)| PosedBone {
+                name: bone.name.clone(),
+                parent: bone.parent,
+                pos: locals[i].0,
+                quat: locals[i].1,
+            }).collect(),
+        )
+    }
+
     /// This entity's per-sequence (clip handle, looping) table, or `None` when
     /// it has no skinned entry.
     pub fn clips(&self, e: EntityId) -> Option<&[(u32, bool)]> {
@@ -1744,6 +1780,33 @@ fn posed_look_joints_at(
     ))
 }
 
+/// Clip-local (pos, quat) of EVERY bone at `(seq, frame)`, built exactly as
+/// [`posed_look_joints_at`] builds its chain locals (root canonicalization for
+/// `player_frame` rigs); callers compose the world chain top-down. MDL order =
+/// parents first.
+fn posed_locals_at(
+    mdl: &MdlAnim,
+    data: &[u8],
+    seq: usize,
+    frame: u32,
+) -> Vec<([f32; 3], [f32; 4])> {
+    let s = &mdl.sequences[seq];
+    mdl.bones
+        .iter()
+        .enumerate()
+        .map(|(i, bone)| {
+            let v = sample_bone_value(data, s, bone, i, frame);
+            let mut q = angle_quaternion([v[3], v[4], v[5]]);
+            let (mut tx, ty, tz) = (v[0], v[1], v[2]);
+            if i == 0 && mdl.root_canon {
+                // Same player_frame canonicalization as [`build_clip_keys`].
+                q = quat_mul(RZ90_QUAT, q);
+                tx = -v[1];
+            }
+            ([tx, ty, tz], q)
+        })
+        .collect()
+}
 /// Torso twist chain of a biped: the pelvis (the bone that roots BOTH legs)
 /// up to the last spine bone below the neck, root→head order, plus the
 /// head/neck look pair. Each joint carries the model-up axis in its parent
