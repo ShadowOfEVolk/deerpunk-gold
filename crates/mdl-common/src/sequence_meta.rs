@@ -37,6 +37,44 @@ const EVENT_OPTIONS: usize = 12;
 /// Read the first event whose NUL-terminated options exactly equal `tag`.
 /// Returns (event seconds, clip duration seconds) for a non-looping sequence.
 pub fn read_sequence_event(bytes: &[u8], sequence: usize, tag: &str) -> Result<(f32, f32), String> {
+    let clip = read_sequence_events(bytes, sequence)?;
+    if clip.looping {
+        return Err(format!("sequence event: sequence {sequence} loops"));
+    }
+    let marker = clip
+        .events
+        .iter()
+        .find(|event| event.tag == tag)
+        .ok_or_else(|| format!("sequence event: tag {tag:?} not found in sequence {sequence}"))?;
+    Ok((
+        marker.frame as f32 / clip.fps,
+        (clip.frames - 1) as f32 / clip.fps,
+    ))
+}
+
+/// An anim event of one sequence: `mstudioevent_t.frame` and its NUL-terminated
+/// `options` (the tag the server dispatches on).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SequenceEvent {
+    pub frame: u32,
+    pub tag: String,
+}
+
+/// Every event of one sequence, in frame order, plus the timing the server
+/// needs to fire them (`read_sequence_event`'s cousin without a tag filter and
+/// also for looping sequences).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SequenceEvents {
+    pub fps: f32,
+    /// Raw frame count, including the duplicate end pose of a loop.
+    pub frames: u32,
+    pub looping: bool,
+    /// Sorted by `frame` (file order is not guaranteed sorted).
+    pub events: Vec<SequenceEvent>,
+}
+
+/// Read every anim event of one sequence from a `.mdl` image.
+pub fn read_sequence_events(bytes: &[u8], sequence: usize) -> Result<SequenceEvents, String> {
     let word = |span: &[u8], offset: usize| {
         u32::from_le_bytes(span[offset..offset + 4].try_into().expect("4-byte word"))
     };
@@ -47,49 +85,53 @@ pub fn read_sequence_event(bytes: &[u8], sequence: usize, tag: &str) -> Result<(
     };
     let header = bytes
         .get(..crate::HEADER_SIZE)
-        .ok_or_else(|| "sequence event: truncated header".to_owned())?;
+        .ok_or_else(|| "sequence events: truncated header".to_owned())?;
     let sequences = table(
         word(header, crate::HDR_SEQ_INDEX),
         word(header, crate::HDR_NUM_SEQ),
         crate::SEQDESC_SIZE,
     )
-    .ok_or_else(|| "sequence event: invalid sequence table".to_owned())?;
+    .ok_or_else(|| "sequence events: invalid sequence table".to_owned())?;
     let desc = sequences
         .chunks_exact(crate::SEQDESC_SIZE)
         .nth(sequence)
-        .ok_or_else(|| format!("sequence event: sequence {sequence} out of range"))?;
-    if word(desc, crate::SEQ_FLAGS) & crate::STUDIO_LOOPING != 0 {
-        return Err(format!("sequence event: sequence {sequence} loops"));
-    }
+        .ok_or_else(|| format!("sequence events: sequence {sequence} out of range"))?;
     let frames = word(desc, crate::SEQ_NUM_FRAMES) as i32;
     let fps = f32::from_bits(word(desc, crate::SEQ_FPS));
-    if frames <= 0 || !fps.is_finite() || fps <= 0.0 {
-        return Err(format!("sequence event: invalid timing for sequence {sequence}"));
+    if frames <= 0 || !fps.is_finite() || fps <= 0.0 || !((frames - 1) as f32 / fps).is_finite() {
+        return Err(format!(
+            "sequence events: invalid timing for sequence {sequence}"
+        ));
     }
-    let duration = (frames - 1) as f32 / fps;
-    if !duration.is_finite() {
-        return Err(format!("sequence event: duration overflow for sequence {sequence}"));
-    }
+    let looping = word(desc, crate::SEQ_FLAGS) & crate::STUDIO_LOOPING != 0;
     let events = table(
         word(desc, SEQ_EVENT_INDEX),
         word(desc, SEQ_NUM_EVENTS),
         EVENT_SIZE,
     )
-    .ok_or_else(|| format!("sequence event: invalid event table for sequence {sequence}"))?;
+    .ok_or_else(|| format!("sequence events: invalid event table for sequence {sequence}"))?;
+    let mut out = Vec::new();
     for event in events.chunks_exact(EVENT_SIZE) {
         let options = &event[EVENT_OPTIONS..];
         let end = options.iter().position(|&byte| byte == 0).ok_or_else(|| {
-            format!("sequence event: unterminated options in sequence {sequence}")
+            format!("sequence events: unterminated options in sequence {sequence}")
         })?;
         let frame = word(event, 0) as i32;
         if !(0..frames).contains(&frame) {
-            return Err(format!("sequence event: event frame {frame} out of range"));
+            return Err(format!("sequence events: event frame {frame} out of range"));
         }
-        if &options[..end] == tag.as_bytes() {
-            return Ok((frame as f32 / fps, duration));
-        }
+        out.push(SequenceEvent {
+            frame: frame as u32,
+            tag: String::from_utf8_lossy(&options[..end]).into_owned(),
+        });
     }
-    Err(format!("sequence event: tag {tag:?} not found in sequence {sequence}"))
+    out.sort_by_key(|event| event.frame);
+    Ok(SequenceEvents {
+        fps,
+        frames: frames as u32,
+        looping,
+        events: out,
+    })
 }
 
 /// Read the gameplay metadata of every sequence from a `.mdl` image. Errors
@@ -173,7 +215,9 @@ mod tests {
     fn sequence_event_reads_exact_options_and_timing() {
         let bytes = event_model();
         assert_eq!(read_sequence_event(&bytes, 1, "hit"), Ok((0.375, 1.0)));
-        assert!(read_sequence_event(&bytes, 1, "hi").unwrap_err().contains("not found"));
+        assert!(read_sequence_event(&bytes, 1, "hi")
+            .unwrap_err()
+            .contains("not found"));
     }
 
     #[test]
@@ -198,13 +242,85 @@ mod tests {
         ] {
             let mut malformed = bytes;
             put_word(&mut malformed, offset, value);
-            assert!(read_sequence_event(&malformed, 1, "hit").is_err(), "{offset}: {value}");
+            assert!(
+                read_sequence_event(&malformed, 1, "hit").is_err(),
+                "{offset}: {value}"
+            );
         }
         let mut malformed = bytes;
         malformed[EVENT_TABLE + EVENT_SIZE + EVENT_OPTIONS..].fill(b'x');
         assert!(read_sequence_event(&malformed, 1, "hit")
             .unwrap_err()
             .contains("unterminated options"));
+    }
+
+    #[test]
+    fn sequence_events_reads_and_sorts() {
+        let bytes = event_model();
+        let events = read_sequence_events(&bytes, 1).unwrap();
+        assert_eq!(events.fps, 8.0);
+        assert_eq!(events.frames, 9);
+        assert!(!events.looping);
+        assert_eq!(
+            events.events,
+            [
+                SequenceEvent {
+                    frame: 0,
+                    tag: "impact".into()
+                },
+                SequenceEvent {
+                    frame: 3,
+                    tag: "hit".into()
+                },
+            ]
+        );
+        let mut reversed = bytes;
+        put_word(&mut reversed, EVENT_TABLE, 7);
+        assert_eq!(
+            read_sequence_events(&reversed, 1).unwrap().events[0].tag,
+            "hit"
+        );
+        assert!(read_sequence_events(&bytes, 0).is_err());
+        assert!(read_sequence_events(&[], 0).is_err());
+        assert!(read_sequence_events(&bytes, usize::MAX).is_err());
+        for (offset, value) in [
+            (crate::HDR_SEQ_INDEX, u32::MAX),
+            (crate::HDR_NUM_SEQ, u32::MAX),
+            (EVENT_DESC + SEQ_NUM_EVENTS, u32::MAX),
+            (EVENT_DESC + SEQ_EVENT_INDEX, u32::MAX),
+            (EVENT_DESC + crate::SEQ_FPS, f32::NAN.to_bits()),
+            (EVENT_DESC + crate::SEQ_FPS, 0),
+            (EVENT_DESC + crate::SEQ_FPS, 1),
+            (EVENT_DESC + crate::SEQ_NUM_FRAMES, 0),
+            (EVENT_TABLE + EVENT_SIZE, 9),
+            (EVENT_TABLE + EVENT_SIZE, u32::MAX),
+        ] {
+            let mut malformed = bytes;
+            put_word(&mut malformed, offset, value);
+            assert!(
+                read_sequence_events(&malformed, 1).is_err(),
+                "{offset}: {value}"
+            );
+        }
+        let mut unterminated = bytes;
+        unterminated[EVENT_TABLE + EVENT_SIZE + EVENT_OPTIONS..].fill(b'x');
+        assert!(read_sequence_events(&unterminated, 1)
+            .unwrap_err()
+            .contains("unterminated options"));
+    }
+
+    #[test]
+    fn sequence_events_loops_and_empty() {
+        let mut bytes = event_model();
+        put_word(
+            &mut bytes,
+            EVENT_DESC + crate::SEQ_FLAGS,
+            crate::STUDIO_LOOPING,
+        );
+        put_word(&mut bytes, EVENT_DESC + SEQ_NUM_EVENTS, 0);
+        let events = read_sequence_events(&bytes, 1).unwrap();
+        assert!(events.looping);
+        assert!(events.events.is_empty());
     }
 
     /// `player/nikita.mdl` under `$GOLD_GAMEDIR`; `None` when unset.

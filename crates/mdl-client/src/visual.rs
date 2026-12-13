@@ -365,10 +365,13 @@ pub fn load_studio_model(
                     // UVs are junk constants, so the part goes to the
                     // procedural-env chrome shader instead of sampling a
                     // single (dark) texel through the lit path.
-                    let shader = if tex.flags & STUDIO_NF_ADDITIVE != 0 {
-                        "file://shaders/studio_additive.wgsl"
-                    } else if tex.flags & STUDIO_NF_CHROME != 0 {
+                    // Chrome beats additive: textures with both bits
+                    // (`chrome_glass`, 0x23) carry junk tri UVs — the additive
+                    // path would sample one texel instead of env-mapping.
+                    let shader = if tex.flags & STUDIO_NF_CHROME != 0 {
                         "file://shaders/studio_chrome.wgsl"
+                    } else if tex.flags & STUDIO_NF_ADDITIVE != 0 {
+                        "file://shaders/studio_additive.wgsl"
                     } else {
                         "file://shaders/studio.wgsl"
                     };
