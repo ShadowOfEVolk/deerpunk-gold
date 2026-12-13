@@ -30,6 +30,9 @@
 //!   deerpunk renderer culls against.
 //! * `s`/`t` are pixel units of the assigned texture; UVs are normalized as
 //!   `s / width`, `t / height` (no V flip: `t = 0` is the top texture row).
+//!   Exception: a texture flagged `STUDIO_NF_UV_COORDS` (Xash3D extension)
+//!   stores `s`/`t` as IEEE half floats already normalized to 0..1 — the
+//!   engine uses them verbatim (`HalfToFloat`, no texture-size division).
 
 use std::path::Path;
 
@@ -65,6 +68,8 @@ pub struct StudioPartRaw {
     pub model_index: usize,
     /// Index into a skin-family row; resolved through [`StudioModelData::skins`].
     pub skinref: usize,
+    /// UVs are pre-normalized half floats when true.
+    pub half_uv: bool,
     pub mesh: Mesh,
 }
 
@@ -234,6 +239,10 @@ pub const STUDIO_NF_FULLBRIGHT: u32 = 0x0004;
 /// blending (`shaders/studio_additive.wgsl` / `studio_skinned_additive.wgsl`).
 pub const STUDIO_NF_ADDITIVE: u32 = 0x0020;
 
+/// Xash3D extension (`engine/studio.h`): the mesh's tri stream carries
+/// IEEE half-float UVs in 0..1 instead of pixel-unit `s`/`t`.
+pub const STUDIO_NF_UV_COORDS: u32 = 1 << 31;
+
 const BODYPART_SIZE: usize = 76; // name[64] nummodels base modelindex
 const MODEL_SIZE: usize = 112; // name[64] type boundingradius nummesh … normindex …
 const MESH_SIZE: usize = 20; // numtris triindex skinref numnorms flags
@@ -377,8 +386,9 @@ impl<'a> Rd<'a> {
     }
 }
 
-/// One triangle corner of the command stream: (vertex, normal, s, t).
-type Corner = (u16, u16, i16, i16);
+/// One decoded stream corner: vertex, normal and the raw `s`/`t` values
+/// (pixel units for ST models, 0..1 floats for `STUDIO_NF_UV_COORDS` ones).
+type Corner = (u16, u16, f32, f32);
 
 struct RawMesh {
     corners: Vec<Corner>,
@@ -386,6 +396,9 @@ struct RawMesh {
     /// file's clockwise-front winding.
     tris: Vec<[u16; 3]>,
     skinref: usize,
+    /// The assigned texture carries `STUDIO_NF_UV_COORDS` — `s`/`t` are
+    /// already normalized; the bake must not divide by the texture size.
+    half_uv: bool,
 }
 
 struct RawModel {
@@ -868,8 +881,11 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
                         "bodypart {i} submodel {m} mesh {k}: skinref {skinref} >= {num_skin_ref} skin refs"
                     )));
                 }
+                let half_uv = skins.first().is_some_and(|row| {
+                    textures[row[skinref] as usize].flags & STUDIO_NF_UV_COORDS != 0
+                });
                 let (corners, tris) =
-                    decode_tri_stream(&rd, triindex as usize, numverts, numnorms)?;
+                    decode_tri_stream(&rd, triindex as usize, numverts, numnorms, half_uv)?;
                 if tris.len() != numtris as usize {
                     return Err(rd.err(format!(
                         "bodypart {i} submodel {m} mesh {k}: stream decodes to {} triangles, header says {numtris}",
@@ -880,6 +896,7 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
                     corners,
                     tris,
                     skinref,
+                    half_uv,
                 });
             }
             models.push(RawModel {
@@ -897,8 +914,8 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
     }
 
     // --- bake parts ----------------------------------------------------------
-    // UVs are normalized against the default (first) skin family's texture;
-    // resolve() rescales if a non-default family remaps to a different size.
+    // Normalize pixel UVs against family 0; resolve() rescales for other sizes.
+    // Half-float UVs are already normalized and independent of texture size.
     let mut parts = Vec::new();
     for (bi, bp) in bodyparts_raw.iter().enumerate() {
         for (mi, model) in bp.models.iter().enumerate() {
@@ -906,10 +923,12 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
                 if mesh.tris.is_empty() {
                     continue;
                 }
-                let default_size = textures
-                    .get(skins[0][mesh.skinref] as usize)
-                    .map(|t| (t.width.max(1) as f32, t.height.max(1) as f32))
-                    .unwrap_or((1.0, 1.0));
+                let default_size = if mesh.half_uv {
+                    (1.0, 1.0)
+                } else {
+                    let t = &textures[skins[0][mesh.skinref] as usize];
+                    (t.width.max(1) as f32, t.height.max(1) as f32)
+                };
                 let mut vertex_bytes = Vec::with_capacity(mesh.corners.len() * VERTEX_STRIDE);
                 let mut bounds_min = [f32::INFINITY; 3];
                 let mut bounds_max = [f32::NEG_INFINITY; 3];
@@ -926,8 +945,8 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
                     vertex_bytes.extend_from_slice(&n[0].to_le_bytes());
                     vertex_bytes.extend_from_slice(&n[1].to_le_bytes());
                     vertex_bytes.extend_from_slice(&n[2].to_le_bytes());
-                    vertex_bytes.extend_from_slice(&(s as f32 / default_size.0).to_le_bytes());
-                    vertex_bytes.extend_from_slice(&(t as f32 / default_size.1).to_le_bytes());
+                    vertex_bytes.extend_from_slice(&(s / default_size.0).to_le_bytes());
+                    vertex_bytes.extend_from_slice(&(t / default_size.1).to_le_bytes());
                 }
                 let mut indices = Vec::with_capacity(mesh.tris.len() * 3);
                 for tri in &mesh.tris {
@@ -944,6 +963,7 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
                     bodypart_index: bi,
                     model_index: mi,
                     skinref: mesh.skinref,
+                    half_uv: mesh.half_uv,
                     mesh: m,
                 });
             }
@@ -1005,16 +1025,55 @@ fn decode_anim_track(rd: &Rd, base: usize, frames: usize) -> Result<Vec<i16>, St
     Ok(out)
 }
 
+/// Widens an IEEE binary16 half to binary32 exactly: sign, exponent and
+/// mantissa shift apart cleanly; subnormals are renormalized, and NaNs keep
+/// their payload.
+fn half_to_float(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if man == 0 {
+            // Zero (including signed zero).
+            sign
+        } else {
+            // Subnormal: renormalize into a binary32 normal.
+            let mut e = 127 - 14;
+            let mut m = man;
+            while m & 0x0400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 0x1f {
+        // Inf / NaN: preserve payload.
+        sign | 0x7f80_0000 | (man << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (man << 13)
+    };
+    f32::from_bits(bits)
+}
+
 /// Decodes a GoldSrc triangle command stream: `i16` count (negative = fan,
 /// positive = strip, 0 = terminator), then `|count|` quads of
-/// `(vertex, normal, s, t)` `i16`s. Strip→list conversion alternates the
+/// `(vertex, normal, s, t)`. UVs are signed `i16` pixels or normalized
+/// binary16 values when `half_uv` is set. Strip→list conversion alternates the
 /// vertex order so every triangle keeps the strip's single orientation.
 fn decode_tri_stream(
     rd: &Rd,
     start: usize,
     num_verts: usize,
     num_norms: usize,
+    half_uv: bool,
 ) -> Result<(Vec<Corner>, Vec<[u16; 3]>), String> {
+    let decode_uv = |bytes| {
+        if half_uv {
+            half_to_float(u16::from_le_bytes(bytes))
+        } else {
+            i16::from_le_bytes(bytes) as f32
+        }
+    };
     let mut corners: Vec<Corner> = Vec::new();
     let mut tris = Vec::new();
     let mut pos = start;
@@ -1032,8 +1091,8 @@ fn decode_tri_stream(
             pos += 8;
             let vi = u16::from_le_bytes(quad[0..2].try_into().unwrap());
             let ni = u16::from_le_bytes(quad[2..4].try_into().unwrap());
-            let s = i16::from_le_bytes(quad[4..6].try_into().unwrap());
-            let t = i16::from_le_bytes(quad[6..8].try_into().unwrap());
+            let s = decode_uv(quad[4..6].try_into().unwrap());
+            let t = decode_uv(quad[6..8].try_into().unwrap());
             if vi as usize >= num_verts {
                 return Err(rd.err(format!(
                     "triangle stream at {start}: vertex index {vi} >= {num_verts}"
@@ -1129,6 +1188,7 @@ impl StudioModelData {
                 // Re-normalize UVs if this family's texture differs in size
                 // from the one the loader normalized against (family 0).
                 let uv_scale = default_row
+                    .filter(|_| !part.half_uv)
                     .map(|row| {
                         let d = self.textures[row[skinref.min(row.len() - 1)] as usize].size();
                         let r = self.textures[texture_index].size();
@@ -1192,6 +1252,35 @@ impl StudioTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_to_float_normals_and_signed_zero() {
+        assert_eq!(half_to_float(0x0000), 0.0);
+        assert!(half_to_float(0x8000).is_sign_negative());
+        assert_eq!(half_to_float(0x3800), 0.5);
+        assert_eq!(half_to_float(0x3c00), 1.0);
+        assert_eq!(half_to_float(0x7bff), 65504.0);
+        assert_eq!(half_to_float(0xbc00), -1.0);
+    }
+
+    #[test]
+    fn half_to_float_subnormals() {
+        // Smallest positive half subnormal: 2^-24.
+        assert_eq!(half_to_float(0x0001), 2f32.powi(-24));
+        // Largest half subnormal: (1023/1024) * 2^-14.
+        assert_eq!(half_to_float(0x03ff), 1023.0 * 2f32.powi(-24));
+    }
+
+    #[test]
+    fn half_to_float_infinities_and_nan_payload() {
+        assert_eq!(half_to_float(0x7c00), f32::INFINITY);
+        assert_eq!(half_to_float(0xfc00), f32::NEG_INFINITY);
+        let nan = half_to_float(0x7e00);
+        assert!(nan.is_nan());
+        assert!(nan.is_sign_positive());
+        // Payload bits survive the widening.
+        assert_eq!(half_to_float(0x7e00).to_bits(), f32::INFINITY.to_bits() | (0x200 << 13));
+    }
 
     #[test]
     fn attachment_inherits_bone_chain_and_rejects_invalid_parent() {
@@ -1394,12 +1483,14 @@ mod tests {
                     bodypart_index: 0,
                     model_index: 0,
                     skinref: 0,
+                    half_uv: false,
                     mesh: tri_mesh(0),
                 },
                 StudioPartRaw {
                     bodypart_index: 0,
                     model_index: 0,
                     skinref: 0,
+                    half_uv: false,
                     mesh: tri_mesh(0),
                 },
                 // Bodypart 0, variant 1: one mesh.
@@ -1407,6 +1498,7 @@ mod tests {
                     bodypart_index: 0,
                     model_index: 1,
                     skinref: 0,
+                    half_uv: false,
                     mesh: tri_mesh(1),
                 },
                 // Bodypart 1 (base 2), variant picked by body bit 1.
@@ -1414,12 +1506,14 @@ mod tests {
                     bodypart_index: 1,
                     model_index: 0,
                     skinref: 1,
+                    half_uv: false,
                     mesh: tri_mesh(2),
                 },
                 StudioPartRaw {
                     bodypart_index: 1,
                     model_index: 1,
                     skinref: 1,
+                    half_uv: false,
                     mesh: tri_mesh(2),
                 },
             ],

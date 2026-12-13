@@ -54,7 +54,7 @@ use deerpunk_engine_sdk::engine::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use gold_mdl_common::components::StudioAnim;
-use gold_mdl_common::STUDIO_NF_ADDITIVE;
+use gold_mdl_common::{STUDIO_NF_ADDITIVE, STUDIO_NF_UV_COORDS};
 
 use crate::visual::StudioVisual;
 use crate::yaw::{LookJoint, TwistJoint, YawBones};
@@ -174,11 +174,16 @@ struct SubModel {
 }
 
 struct RawMesh {
-    /// (vertex, normal, s, t) corners of the command stream.
-    corners: Vec<(u16, u16, i16, i16)>,
+    /// (vertex, normal, s, t) corners of the command stream. `s`/`t` are
+    /// pixel ST unless [`RawMesh::half_uv`] — then normalized UV_COORDS
+    /// decoded from LE IEEE half floats.
+    corners: Vec<(u16, u16, f32, f32)>,
     /// Triangles as indices into `corners` (native CW winding of the file).
     tris: Vec<[u16; 3]>,
     skinref: usize,
+    /// Texture (family 0) carries `STUDIO_NF_UV_COORDS`: s/t are normalized
+    /// half floats, not pixel ST.
+    half_uv: bool,
 }
 
 struct Bodypart {
@@ -200,6 +205,9 @@ struct MdlAnim {
     bodyparts: Vec<Bodypart>,
     /// (width, height) per texture index — for UV normalization.
     tex_sizes: Vec<(u32, u32)>,
+    /// `mstudiotexture_t.flags` per texture index (only the UV_COORDS bit is
+    /// consumed here).
+    tex_flags: Vec<u32>,
     /// player_frame: the standing constant root lift (bind z − seq 0 frame 0
     /// root z, ≈ the hull-center to standing-sole distance). FALLBACK for
     /// poses with a lifted sole (jumps); the working compensation is now
@@ -548,11 +556,13 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
     let texture_index = rd.u32(HDR_TEXTURE_INDEX)? as usize;
     let tex_span = rd.span(texture_index, num_textures * TEXTURE_SIZE, "texture array")?;
     let mut tex_sizes = Vec::with_capacity(num_textures);
+    let mut tex_flags = Vec::with_capacity(num_textures);
     for i in 0..num_textures {
         let base = i * TEXTURE_SIZE;
         let width = u32::from_le_bytes(tex_span[base + 68..base + 72].try_into().unwrap());
         let height = u32::from_le_bytes(tex_span[base + 72..base + 76].try_into().unwrap());
         tex_sizes.push((width, height));
+        tex_flags.push(u32::from_le_bytes(tex_span[base + 64..base + 68].try_into().unwrap()));
     }
 
     // --- skin families ------------------------------------------------------
@@ -585,6 +595,18 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
         }
     }
 
+    // Built before the bodypart loop so the loop can push into it directly.
+    let mut mdl = MdlAnim {
+        bones,
+        sequences,
+        skins,
+        bodyparts: Vec::with_capacity(num_bodyparts),
+        tex_sizes,
+        tex_flags,
+        root_z_lift: 0.0,
+        root_canon: false,
+    };
+
     // --- bodyparts → submodels: vertinfo + raw vertices/normals -------------
     // Validate the table range (fields below are read through rd.i32).
     rd.span(
@@ -592,7 +614,6 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
         num_bodyparts * BODYPART_SIZE,
         "bodypart array",
     )?;
-    let mut bodyparts = Vec::with_capacity(num_bodyparts);
     for i in 0..num_bodyparts {
         let base = i * BODYPART_SIZE;
         let name = String::from_utf8_lossy(
@@ -676,7 +697,7 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                     f32::from_le_bytes(raw[8..12].try_into().unwrap()),
                 ];
                 verts.push(transform_point(
-                    &bones[vertinfo[v] as usize].world,
+                    &mdl.bones[vertinfo[v] as usize].world,
                     [x, y, z],
                 ));
             }
@@ -693,7 +714,7 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                     f32::from_le_bytes(raw[4..8].try_into().unwrap()),
                     f32::from_le_bytes(raw[8..12].try_into().unwrap()),
                 ];
-                norms.push(rotate_vector(&bones[norminfo[n] as usize].world, [x, y, z]));
+                norms.push(rotate_vector(&mdl.bones[norminfo[n] as usize].world, [x, y, z]));
             }
             let mesh_span = rd.span(
                 meshindex as usize,
@@ -719,8 +740,20 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                         "bodypart {i} submodel {m} mesh {k}: skinref {skinref} >= {num_skin_ref} skin refs"
                     )));
                 }
+                // Family 0 decides the texture (and its UV convention); other
+                // families only remap to textures sharing the same layout.
+                let ti = mdl
+                    .skins
+                    .first()
+                    .and_then(|row| row.get(skinref))
+                    .copied()
+                    .unwrap_or(0) as usize;
+                let half_uv = mdl
+                    .tex_flags
+                    .get(ti)
+                    .is_some_and(|f| f & STUDIO_NF_UV_COORDS != 0);
                 let (corners, tris) =
-                    decode_tri_stream(&rd, triindex as usize, numverts, numnorms)?;
+                    decode_tri_stream(&rd, triindex as usize, numverts, numnorms, half_uv)?;
                 if tris.len() != numtris as usize {
                     return Err(rd.err(format!(
                         "bodypart {i} submodel {m} mesh {k}: stream decodes to {} triangles, header says {numtris}",
@@ -731,6 +764,7 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                     corners,
                     tris,
                     skinref,
+                    half_uv,
                 });
             }
             models.push(SubModel {
@@ -740,7 +774,7 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                 meshes,
             });
         }
-        bodyparts.push(Bodypart {
+        mdl.bodyparts.push(Bodypart {
             name,
             base: group_base,
             nummodels: nummodels.max(0) as u32,
@@ -748,15 +782,21 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
         });
     }
 
-    Ok(MdlAnim {
-        bones,
-        sequences,
-        skins,
-        bodyparts,
-        tex_sizes,
-        root_z_lift: 0.0,
-        root_canon: false,
-    })
+    Ok(mdl)
+}
+
+/// LE IEEE binary16 → f32 (subnormals, signed zero, Inf, NaN included).
+fn half_to_float(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x3ff) as u32;
+    let bits = match exp {
+        0 if frac == 0 => sign,                            // ±0
+        0 => sign | ((127 - 15 + 1) << 23) | (frac << 13), // subnormal → normal
+        31 => sign | (0xff << 23) | (frac << 13),          // Inf / NaN
+        e => sign | ((e + 127 - 15) << 23) | (frac << 13), // normal
+    };
+    f32::from_bits(bits)
 }
 
 /// Triangle command stream (1:1 with gold-mdl-common's `decode_tri_stream`):
@@ -770,8 +810,9 @@ fn decode_tri_stream(
     start: usize,
     num_verts: usize,
     num_norms: usize,
-) -> Result<(Vec<(u16, u16, i16, i16)>, Vec<[u16; 3]>), String> {
-    let mut corners: Vec<(u16, u16, i16, i16)> = Vec::new();
+    half_uv: bool,
+) -> Result<(Vec<(u16, u16, f32, f32)>, Vec<[u16; 3]>), String> {
+    let mut corners: Vec<(u16, u16, f32, f32)> = Vec::new();
     let mut tris: Vec<[u16; 3]> = Vec::new();
     let mut pos = start;
     loop {
@@ -788,8 +829,17 @@ fn decode_tri_stream(
             pos += 8;
             let vi = u16::from_le_bytes(quad[0..2].try_into().unwrap());
             let ni = u16::from_le_bytes(quad[2..4].try_into().unwrap());
-            let s = i16::from_le_bytes(quad[4..6].try_into().unwrap());
-            let t = i16::from_le_bytes(quad[6..8].try_into().unwrap());
+            let (s, t) = if half_uv {
+                (
+                    half_to_float(u16::from_le_bytes(quad[4..6].try_into().unwrap())),
+                    half_to_float(u16::from_le_bytes(quad[6..8].try_into().unwrap())),
+                )
+            } else {
+                (
+                    f32::from(i16::from_le_bytes(quad[4..6].try_into().unwrap())),
+                    f32::from(i16::from_le_bytes(quad[6..8].try_into().unwrap())),
+                )
+            };
             if vi as usize >= num_verts {
                 return Err(rd.err(format!(
                     "triangle stream at {start}: vertex index {vi} >= {num_verts}"
@@ -1592,6 +1642,7 @@ fn ensure_model<'a>(
                             skins: Vec::new(),
                             bodyparts: Vec::new(),
                             tex_sizes: Vec::new(),
+                            tex_flags: Vec::new(),
                             root_z_lift: 0.0,
                             root_canon: false,
                         },
@@ -2111,6 +2162,16 @@ fn build_model_visual(
                 {
                     let base_v = (vertex_bytes.len() / SKINNED_STRIDE) as u32;
                     let first_index = indices.len() as u32;
+                    // Family 0 remap (as in the material loop) → texture size;
+                    // half-UV textures store normalized UVs verbatim.
+                    let ti0 = mdl
+                        .skins
+                        .first()
+                        .and_then(|row| row.get(mesh.skinref))
+                        .copied()
+                        .unwrap_or(0) as usize;
+                    let (tw, th) = mdl.tex_sizes.get(ti0).copied().unwrap_or((1, 1));
+                    let (tw, th) = (tw.max(1) as f32, th.max(1) as f32);
                     for &ci in &corners {
                         let (vi, ni, s, t) = mesh.corners[ci];
                         let p = bake(sub.verts[vi as usize]);
@@ -2122,10 +2183,15 @@ fn build_model_visual(
                         vertex_bytes.extend_from_slice(&n[0].to_le_bytes());
                         vertex_bytes.extend_from_slice(&n[1].to_le_bytes());
                         vertex_bytes.extend_from_slice(&n[2].to_le_bytes());
-                        let (tw, th) = mdl.tex_sizes.get(mesh.skinref).copied().unwrap_or((1, 1));
-                        let (tw, th) = (tw.max(1) as f32, th.max(1) as f32);
-                        vertex_bytes.extend_from_slice(&(s as f32 / tw).to_le_bytes());
-                        vertex_bytes.extend_from_slice(&(t as f32 / th).to_le_bytes());
+                        // STUDIO_NF_UV_COORDS: already normalized half floats —
+                        // write verbatim; otherwise pixel ST ÷ texture size.
+                        let (u, v) = if mesh.half_uv {
+                            (s, t)
+                        } else {
+                            (s / tw, t / th)
+                        };
+                        vertex_bytes.extend_from_slice(&u.to_le_bytes());
+                        vertex_bytes.extend_from_slice(&v.to_le_bytes());
                         // JOINTS_0 = the vertex bone (vertinfo), weights (1,0,0,0).
                         vertex_bytes.extend_from_slice(&joint.to_le_bytes());
                         vertex_bytes.extend_from_slice(&0u32.to_le_bytes());
