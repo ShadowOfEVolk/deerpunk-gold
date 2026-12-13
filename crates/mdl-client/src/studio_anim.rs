@@ -1279,6 +1279,14 @@ impl AnimState {
     /// refcount. No entry — does nothing.
     pub fn drop_entry(&mut self, api: &EngineApi, e: EntityId) {
         if let Some(entry) = self.entries.remove(&e) {
+            // The carrier can outlive the visual. Detach the borrowed group
+            // table and palette before releasing their backing resources.
+            let w = &api.client_world;
+            if w.is_alive(e) {
+                w.remove(e, MultiMesh3D::index());
+                w.remove(e, AnimationPlayer::index());
+                w.remove(e, SkinnedMesh3D::index());
+            }
             destroy_entry(api, &mut self.models, entry);
         }
     }
@@ -1335,9 +1343,7 @@ pub fn ensure_entity(
         }
         // Model (or player_frame variant) changed — rebuild (different
         // mesh/groups/skeleton).
-        if let Some(entry) = anim.entries.remove(&e) {
-            destroy_entry(api, &mut anim.models, entry);
-        }
+        anim.drop_entry(api, e);
     }
     let Some(model) = ensure_model(api, anim, path, player_frame) else {
         return false;
@@ -2224,7 +2230,7 @@ mod tests {
     }
 
     /// Real nikita.mdl — the player model (player_frame is the subject of the
-    /// tests below; 40 bones, 77 sequences, pxstudiomdl output).
+    /// tests below; 40 bones, pxstudiomdl rig).
     fn nikita_mdl() -> Option<(MdlAnim, Vec<u8>)> {
         let bytes = read_mdl("models/player/nikita.mdl")?;
         let mdl = parse_mdl_anim(&bytes, "nikita.mdl").expect("parse nikita.mdl");
@@ -2258,7 +2264,6 @@ mod tests {
             return;
         };
         assert_eq!(mdl.bones.len(), 40);
-        assert_eq!(mdl.sequences.len(), 77);
         assert!(
             (mdl.bones[0].value[2] - 39.5261).abs() < 0.01,
             "bind root z"
@@ -2322,7 +2327,7 @@ mod tests {
             (keys[8] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-2,
             "clip root qw (Rz90)"
         );
-        // Clips build for ALL 77 sequences (light smoke over key building).
+        // Include additional cycles authored on top of the original rig.
         for i in 0..mdl.sequences.len() {
             assert!(
                 build_clip_keys(&mdl, &bytes, i).is_some(),

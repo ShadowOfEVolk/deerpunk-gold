@@ -29,6 +29,68 @@ pub struct SequenceMeta {
 // label[32] @0, fps @32, flags @36, activity @40, actweight @44, …
 const SEQ_ACTIVITY: usize = 40;
 const SEQ_ACT_WEIGHT: usize = 44;
+const SEQ_NUM_EVENTS: usize = 48;
+const SEQ_EVENT_INDEX: usize = 52;
+const EVENT_SIZE: usize = 76;
+const EVENT_OPTIONS: usize = 12;
+
+/// Read the first event whose NUL-terminated options exactly equal `tag`.
+/// Returns (event seconds, clip duration seconds) for a non-looping sequence.
+pub fn read_sequence_event(bytes: &[u8], sequence: usize, tag: &str) -> Result<(f32, f32), String> {
+    let word = |span: &[u8], offset: usize| {
+        u32::from_le_bytes(span[offset..offset + 4].try_into().expect("4-byte word"))
+    };
+    let table = |offset: u32, count: u32, stride: usize| {
+        let start = usize::try_from(i32::try_from(offset).ok()?).ok()?;
+        let count = usize::try_from(i32::try_from(count).ok()?).ok()?;
+        bytes.get(start..start.checked_add(count.checked_mul(stride)?)?)
+    };
+    let header = bytes
+        .get(..crate::HEADER_SIZE)
+        .ok_or_else(|| "sequence event: truncated header".to_owned())?;
+    let sequences = table(
+        word(header, crate::HDR_SEQ_INDEX),
+        word(header, crate::HDR_NUM_SEQ),
+        crate::SEQDESC_SIZE,
+    )
+    .ok_or_else(|| "sequence event: invalid sequence table".to_owned())?;
+    let desc = sequences
+        .chunks_exact(crate::SEQDESC_SIZE)
+        .nth(sequence)
+        .ok_or_else(|| format!("sequence event: sequence {sequence} out of range"))?;
+    if word(desc, crate::SEQ_FLAGS) & crate::STUDIO_LOOPING != 0 {
+        return Err(format!("sequence event: sequence {sequence} loops"));
+    }
+    let frames = word(desc, crate::SEQ_NUM_FRAMES) as i32;
+    let fps = f32::from_bits(word(desc, crate::SEQ_FPS));
+    if frames <= 0 || !fps.is_finite() || fps <= 0.0 {
+        return Err(format!("sequence event: invalid timing for sequence {sequence}"));
+    }
+    let duration = (frames - 1) as f32 / fps;
+    if !duration.is_finite() {
+        return Err(format!("sequence event: duration overflow for sequence {sequence}"));
+    }
+    let events = table(
+        word(desc, SEQ_EVENT_INDEX),
+        word(desc, SEQ_NUM_EVENTS),
+        EVENT_SIZE,
+    )
+    .ok_or_else(|| format!("sequence event: invalid event table for sequence {sequence}"))?;
+    for event in events.chunks_exact(EVENT_SIZE) {
+        let options = &event[EVENT_OPTIONS..];
+        let end = options.iter().position(|&byte| byte == 0).ok_or_else(|| {
+            format!("sequence event: unterminated options in sequence {sequence}")
+        })?;
+        let frame = word(event, 0) as i32;
+        if !(0..frames).contains(&frame) {
+            return Err(format!("sequence event: event frame {frame} out of range"));
+        }
+        if &options[..end] == tag.as_bytes() {
+            return Ok((frame as f32 / fps, duration));
+        }
+    }
+    Err(format!("sequence event: tag {tag:?} not found in sequence {sequence}"))
+}
 
 /// Read the gameplay metadata of every sequence from a `.mdl` image. Errors
 /// are human-readable strings (like [`crate::load`]).
@@ -80,6 +142,71 @@ pub fn read_sequence_meta(bytes: &[u8]) -> Result<Vec<SequenceMeta>, String> {
 mod tests {
     use super::*;
 
+    const EVENT_DESC: usize = crate::HEADER_SIZE + crate::SEQDESC_SIZE;
+    const EVENT_TABLE: usize = EVENT_DESC + crate::SEQDESC_SIZE;
+
+    fn put_word(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn event_model() -> [u8; EVENT_TABLE + 2 * EVENT_SIZE] {
+        let mut bytes = [0; EVENT_TABLE + 2 * EVENT_SIZE];
+        for (offset, value) in [
+            (crate::HDR_NUM_SEQ, 2),
+            (crate::HDR_SEQ_INDEX, crate::HEADER_SIZE as u32),
+            (EVENT_DESC + crate::SEQ_FPS, 8.0f32.to_bits()),
+            (EVENT_DESC + crate::SEQ_NUM_FRAMES, 9),
+            (EVENT_DESC + SEQ_NUM_EVENTS, 2),
+            (EVENT_DESC + SEQ_EVENT_INDEX, EVENT_TABLE as u32),
+            (EVENT_TABLE + EVENT_SIZE, 3),
+        ] {
+            put_word(&mut bytes, offset, value);
+        }
+        let first_options = EVENT_TABLE + EVENT_OPTIONS;
+        bytes[first_options..first_options + 6].copy_from_slice(b"impact");
+        let second_options = first_options + EVENT_SIZE;
+        bytes[second_options..second_options + 8].copy_from_slice(b"hit\0junk");
+        bytes
+    }
+
+    #[test]
+    fn sequence_event_reads_exact_options_and_timing() {
+        let bytes = event_model();
+        assert_eq!(read_sequence_event(&bytes, 1, "hit"), Ok((0.375, 1.0)));
+        assert!(read_sequence_event(&bytes, 1, "hi").unwrap_err().contains("not found"));
+    }
+
+    #[test]
+    fn sequence_event_rejects_bad_tables_and_fields() {
+        let bytes = event_model();
+        assert!(read_sequence_event(&[], 0, "hit").is_err());
+        assert!(read_sequence_event(&bytes[..EVENT_TABLE - 1], 1, "hit").is_err());
+        assert!(read_sequence_event(&bytes[..bytes.len() - 1], 1, "hit").is_err());
+        assert!(read_sequence_event(&bytes, usize::MAX, "hit").is_err());
+        for (offset, value) in [
+            (crate::HDR_SEQ_INDEX, u32::MAX),
+            (crate::HDR_NUM_SEQ, u32::MAX),
+            (EVENT_DESC + SEQ_NUM_EVENTS, u32::MAX),
+            (EVENT_DESC + SEQ_EVENT_INDEX, u32::MAX),
+            (EVENT_DESC + crate::SEQ_FPS, f32::NAN.to_bits()),
+            (EVENT_DESC + crate::SEQ_FPS, 0),
+            (EVENT_DESC + crate::SEQ_FPS, 1),
+            (EVENT_DESC + crate::SEQ_NUM_FRAMES, 0),
+            (EVENT_DESC + crate::SEQ_FLAGS, crate::STUDIO_LOOPING),
+            (EVENT_TABLE + EVENT_SIZE, 9),
+            (EVENT_TABLE + EVENT_SIZE, u32::MAX),
+        ] {
+            let mut malformed = bytes;
+            put_word(&mut malformed, offset, value);
+            assert!(read_sequence_event(&malformed, 1, "hit").is_err(), "{offset}: {value}");
+        }
+        let mut malformed = bytes;
+        malformed[EVENT_TABLE + EVENT_SIZE + EVENT_OPTIONS..].fill(b'x');
+        assert!(read_sequence_event(&malformed, 1, "hit")
+            .unwrap_err()
+            .contains("unterminated options"));
+    }
+
     /// `player/nikita.mdl` under `$GOLD_GAMEDIR`; `None` when unset.
     fn player_meta() -> Option<Vec<SequenceMeta>> {
         let gamedir = std::env::var("GOLD_GAMEDIR").ok()?;
@@ -94,7 +221,6 @@ mod tests {
             eprintln!("skipping: GOLD_GAMEDIR unset");
             return;
         };
-        assert_eq!(meta.len(), 77);
         // Names + activity by the legacy GoldSrc numbering (verified against a
         // seqdesc dump).
         let find = |label: &str| {
