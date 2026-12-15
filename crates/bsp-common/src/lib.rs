@@ -42,7 +42,7 @@ mod world_light;
 
 pub use brush_convex::{map_brush_convexes, map_brush_convexes_by_model, BrushConvex};
 pub use bsp_entities::{parse_entity_blocks, parse_vec3_str, EntityKv};
-pub use entities::{map_brush_styles, map_entities, map_model_bounds, BrushStyle};
+pub use entities::{brush_styles, map_brush_styles, map_entities, map_model_bounds, BrushStyle};
 pub use lightmap::{default_style_curves, style_curve, values_texture, STYLE_COUNT};
 pub use loaders::bsp::register_bsp_loader;
 pub use materials::{

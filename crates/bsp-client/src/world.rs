@@ -3,6 +3,7 @@
 //! child visual spawns.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use deerpunk_engine_sdk::engine::components::{Mesh3D, TransformComponent};
 use deerpunk_engine_sdk::engine::material::{DrawMaterial, MaterialHandle};
@@ -12,6 +13,7 @@ use gold_bsp_common::components::BspModel;
 use gold_bsp_common::{BrushStyle, WorldVisual};
 
 use crate::pvs::WorldPvs;
+use crate::sidecars::SidecarIndex;
 
 /// The parsed map the frame-budgeted visual build consumes: `world_visual`
 /// plus the per-submodel render styles — parsed exactly once per map
@@ -28,16 +30,25 @@ pub struct BspBuild {
     /// Resolved materials, parallel to `visual.groups[0..next_group]` —
     /// phase 1 fills this budgeted per frame; phase 2 spawns with it.
     pub mats: Vec<MaterialHandle>,
+    /// PrimeXT texture sidecars found for this map's miptex names (probed
+    /// once here, at load; referenced read-only during the material phase).
+    pub sidecars: SidecarIndex,
 }
 
 impl BspBuild {
     /// Fresh build at the start of the material phase.
     pub fn new(visual: WorldVisual, styles: HashMap<u32, BrushStyle>) -> Self {
+        // The gamedir is the caller's cwd (the `maps/<name>.bsp` convention).
+        let sidecars = SidecarIndex::scan(
+            Path::new("textures"),
+            visual.groups.iter().map(|g| &g.texture),
+        );
         Self {
             visual,
             styles,
             next_group: 0,
             mats: Vec::new(),
+            sidecars,
         }
     }
 }

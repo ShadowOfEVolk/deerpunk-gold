@@ -21,6 +21,13 @@
 //! per-vertex UV plus `k * 0.25` in V addresses slot `k` —
 //! `tile_slot_stride_v` is therefore always exactly `0.25`.
 //!
+//! XASH deluxemap (extra lump 0 of the v4 `XASH` extra header, or a `.dlit`
+//! sidecar, size-validated against the lighting lump) is packed into the
+//! atlas's RIGHT half with the exact same tile layout: mesh UVs address the
+//! color half (atlas `uv_width`), the shader samples color at `uv * 0.5`
+//! and direction at `uv * 0.5 + 0.5` — direction bytes pass through
+//! unmodified (neutral = 128).
+//!
 //! Lightstyles are CPU-driven: the curves live here, the client walks them
 //! at the classic 10 Hz tick and uploads the current value of every style
 //! as a 64×1 texture (`values_texture`) via `api.textures.update_texture_fmt`
@@ -48,6 +55,24 @@ pub const STYLE_SLOTS: usize = 4;
 
 /// GPU texture width cap for the lightmap atlas.
 const MAX_ATLAS_WIDTH: u32 = 8192;
+
+/// XASH v4 extra lump 0 (deluxemap): a `dextrahdr_t` sits right after the
+/// 124-byte BSP30 header — ident `"XASH"`, version 4, then 12 `(ofs, len)`
+/// pairs; lump 0 holds tangent-space directions, 3 bytes/texel, byte-parallel
+/// to the lighting lump. Returns the raw lump bytes, `None` when absent.
+pub fn extra_deluxe_lump(bsp: &[u8]) -> Option<&[u8]> {
+    const HDR: usize = 4 + 15 * 8;
+    let hdr = bsp.get(HDR..HDR + 8)?;
+    if hdr[..4] != *b"XASH" || u32::from_le_bytes(hdr[4..].try_into().ok()?) != 4 {
+        return None;
+    }
+    let read = |p: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bsp.get(p..p + 4)?.try_into().ok()?))
+    };
+    let ofs = read(HDR + 8)? as usize;
+    let len = read(HDR + 12)? as usize;
+    (len > 0).then_some(()).and_then(|()| bsp.get(ofs..ofs + len))
+}
 
 /// Lightmap projection of one face.
 #[derive(Clone)]
@@ -217,6 +242,16 @@ pub struct LmAtlas {
     /// UV of the reserved white tile's center (band 0) — the sample target
     /// for faces without lightmap data (fullbright).
     pub white_uv: [f32; 2],
+    /// Deluxemap presence flag (XASH v4 extra lump 0 or a `.dlit` sidecar,
+    /// validated against the lighting lump).
+    pub deluxe: bool,
+    /// Width the mesh lightmap UVs are normalized against: the color half.
+    /// When [`LmAtlas::deluxe`] is set, `width == 2 * uv_width` — the color
+    /// light lives in the left half at the original layout, the direction
+    /// half mirrors it on the right; the shader samples color at `uv * 0.5`
+    /// and direction at `uv * 0.5 + 0.5` (V unchanged), so mesh UVs never
+    /// change.
+    pub uv_width: u32,
 }
 
 impl LmAtlas {
@@ -225,7 +260,51 @@ impl LmAtlas {
     /// skipped; a 1×1 white tile is reserved first for the fullbright
     /// path. The band height starts just above the tallest tile and grows
     /// until the shelf pack fits [`MAX_ATLAS_WIDTH`].
-    pub fn build(faces: &mut [Option<FaceLightmap>], lighting: &Lighting) -> Option<LmAtlas> {
+    /// `deluxe`: raw XASH v4 extra lump 0 bytes (or a `.dlit` sidecar).
+    /// Accepted when its texel count matches the color lump's (RGB color:
+    /// same size; mono color: 3× size — the deluxe data is always 3 bytes
+    /// per texel); otherwise ignored with a warning and the atlas packs
+    /// color-only.
+    pub fn build<'a>(
+        faces: &mut [Option<FaceLightmap>],
+        lighting: &Lighting<'a>,
+        deluxe: Option<&'a [u8]>,
+    ) -> Option<LmAtlas> {
+        let deluxe = deluxe.filter(|d| {
+            let ok = if lighting.rgb {
+                d.len() == lighting.data.len()
+            } else {
+                d.len() == lighting.data.len() * 3
+            };
+            if !ok {
+                log::warn!(
+                    "[gold-bsp] deluxemap lump size {} does not match lighting lump {} texels \
+                     ({}) — ignoring",
+                    d.len(),
+                    lighting.data.len() / lighting.bytes_per_texel(),
+                    if lighting.rgb { "rgb" } else { "mono" }
+                );
+            }
+            ok
+        });
+        let deluxe = deluxe.map(|d| Lighting { data: d, rgb: true });
+        if let Some(a) = Self::build_inner(faces, lighting, deluxe.as_ref()) {
+            return Some(a);
+        }
+        if deluxe.is_some() {
+            // A direction half doubles the texture width; beyond the cap a
+            // color-only atlas beats no atlas at all.
+            log::warn!("[gold-bsp] atlas too wide for packed deluxe — falling back to color-only");
+            return Self::build_inner(faces, lighting, None);
+        }
+        None
+    }
+
+    fn build_inner(
+        faces: &mut [Option<FaceLightmap>],
+        lighting: &Lighting,
+        deluxe: Option<&Lighting>,
+    ) -> Option<LmAtlas> {
         let mut max_w = 1u32;
         let mut max_h = 1u32;
         let mut area: u64 = 0;
@@ -235,6 +314,11 @@ impl LmAtlas {
             area += (f.width as u64 + 2) * (f.height as u64 + 2);
         }
         let total = faces.iter().flatten().count() + 1; // + white tile
+        let band_cap = MAX_ATLAS_WIDTH / (1 + u32::from(deluxe.is_some()));
+        if max_w > band_cap {
+            // A single tile wider than the capped band cannot pack deluxe.
+            return None;
+        }
 
         // Order tiles tall-first for tight shelves; remember originals.
         let mut order: Vec<usize> = (0..faces.len()).filter(|&i| faces[i].is_some()).collect();
@@ -247,7 +331,7 @@ impl LmAtlas {
         // so short tiles spread over several shelf rows.
         let mut slot_h = 64u32.max((max_h + 2).next_power_of_two());
         loop {
-            let Some(placed) = Self::try_pack(&order, faces, slot_h) else {
+            let Some(placed) = Self::try_pack(&order, faces, slot_h, band_cap) else {
                 slot_h = slot_h.saturating_mul(2);
                 if slot_h > 4096 {
                     return None;
@@ -260,9 +344,9 @@ impl LmAtlas {
                 // try_pack already failed → treat as slot growth below.
             }
             let band_w = Self::packed_width(&placed, faces, &order, slot_h);
-            if band_w <= MAX_ATLAS_WIDTH {
+            if band_w <= band_cap {
                 return Some(Self::blit_all(
-                    faces, &order, &placed, slot_h, band_w, lighting,
+                    faces, &order, &placed, slot_h, band_w, lighting, deluxe,
                 ));
             }
             slot_h = slot_h.saturating_mul(2);
@@ -280,9 +364,10 @@ impl LmAtlas {
         order: &[usize],
         faces: &[Option<FaceLightmap>],
         slot_h: u32,
+        band_cap: u32,
     ) -> Option<Vec<(u32, u32)>> {
         let mut placed: Vec<(u32, u32)> = Vec::new();
-        let mut packer = ShelfPacker::new(MAX_ATLAS_WIDTH, slot_h);
+        let mut packer = ShelfPacker::new(band_cap, slot_h);
         placed.push(packer.alloc(1, 1)?); // reserved white tile
         for &i in order {
             let f = faces[i].as_ref().unwrap();
@@ -306,6 +391,9 @@ impl LmAtlas {
         w
     }
 
+    /// `width` is the color band width; with `deluxe` the final texture is
+    /// `2 * width`, the right half blitted separately and row-merged so no
+    /// deluxe gutter can bleed into the color half.
     fn blit_all(
         faces: &mut [Option<FaceLightmap>],
         order: &[usize],
@@ -313,9 +401,11 @@ impl LmAtlas {
         slot_h: u32,
         width: u32,
         lighting: &Lighting,
+        deluxe: Option<&Lighting>,
     ) -> LmAtlas {
         let height = slot_h * STYLE_SLOTS as u32;
         let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let mut dx_pixels = deluxe.map(|_| vec![0u8; (width * height * 4) as usize]);
 
         let white = placed[0];
         for band in 0..STYLE_SLOTS as u32 {
@@ -330,6 +420,22 @@ impl LmAtlas {
                 1,
                 false,
             );
+        }
+        if let Some(dp) = dx_pixels.as_mut() {
+            for band in 0..STYLE_SLOTS as u32 {
+                // Neutral direction (128,128,128) for the fullbright tile.
+                blit_padded(
+                    dp,
+                    width,
+                    height,
+                    white.0,
+                    white.1 + band * slot_h,
+                    &[128, 128, 128, 255],
+                    1,
+                    1,
+                    false,
+                );
+            }
         }
         let white_uv = [
             (white.0 as f32 + 0.5) / width as f32,
@@ -376,15 +482,63 @@ impl LmAtlas {
                     slot.height,
                     true,
                 );
+                // Direction half: byte-parallel to the color blocks. The
+                // deluxe lump is always 3 bytes/texel; for mono color maps
+                // the byte offset converts from the 1-byte color stride.
+                if let Some((dp, dl)) = dx_pixels.as_mut().zip(deluxe) {
+                    // Unused slots stay black like their color half; a used
+                    // slot with an out-of-range block blits neutral so the
+                    // shader's direction decode stays bounded.
+                    let dx_src: Vec<u8> = if band >= slot.nstyles {
+                        vec![0u8; texels as usize * 3]
+                    } else {
+                        let dx_ofs = slot.block_ofs / bpt * 3
+                            + band.checked_mul(texels as usize).unwrap_or(usize::MAX) * 3;
+                        dl.data
+                            .get(dx_ofs..dx_ofs + texels as usize * 3)
+                            .map(<[u8]>::to_vec)
+                            .unwrap_or_else(|| vec![128u8; texels as usize * 3])
+                    };
+                    blit_padded(
+                        dp,
+                        width,
+                        height,
+                        x,
+                        y + band as u32 * slot_h,
+                        &dx_src,
+                        slot.width,
+                        slot.height,
+                        true,
+                    );
+                }
             }
         }
 
+        // Merge the two halves: row [color | direction], mesh UVs address
+        // the color half (uv_width) unchanged.
+        let packed = dx_pixels.is_some();
+        let (final_w, final_pixels) = match dx_pixels {
+            None => (width, pixels),
+            Some(dp) => {
+                let row = (width * 4) as usize;
+                let mut full = vec![0u8; row * height as usize * 2];
+                for y in 0..height as usize {
+                    full[y * 2 * row..y * 2 * row + row].copy_from_slice(&pixels[y * row..][..row]);
+                    full[y * 2 * row + row..(y + 1) * 2 * row]
+                        .copy_from_slice(&dp[y * row..][..row]);
+                }
+                (width * 2, full)
+            }
+        };
+
         LmAtlas {
-            width,
+            width: final_w,
             height,
             slot_h,
-            pixels,
+            pixels: final_pixels,
             white_uv,
+            deluxe: packed,
+            uv_width: width,
         }
     }
 }
@@ -400,7 +554,7 @@ pub fn lm_uv(lm: &FaceLightmap, atlas: &LmAtlas, s: f64, t: f64) -> [f32; 2] {
     u = (u as f32).clamp(0.5, umax.max(0.5)) as f64;
     v = (v as f32).clamp(0.5, vmax.max(0.5)) as f64;
     [
-        (lm.atlas_x as f32 + u as f32) / atlas.width.max(1) as f32,
+        (lm.atlas_x as f32 + u as f32) / atlas.uv_width.max(1) as f32,
         (lm.atlas_y as f32 + v as f32) / atlas.height.max(1) as f32,
     ]
 }
@@ -595,8 +749,10 @@ mod tests {
             data: &data,
             rgb: false,
         };
-        let atlas = LmAtlas::build(&mut slots, &lighting).expect("atlas");
+        let atlas = LmAtlas::build(&mut slots, &lighting, None).expect("atlas");
         assert_eq!(atlas.height, atlas.slot_h * 4);
+        assert!(!atlas.deluxe);
+        assert_eq!(atlas.uv_width, atlas.width);
         let f0 = slots[0].clone().unwrap();
         let f1 = slots[1].clone().unwrap();
         let px = |lm: &FaceLightmap, dx: u32, dy: u32, band: u32| -> [u8; 4] {
@@ -636,7 +792,7 @@ mod tests {
             data: &data,
             rgb: true,
         };
-        let atlas = LmAtlas::build(&mut slots, &lighting).expect("atlas");
+        let atlas = LmAtlas::build(&mut slots, &lighting, None).expect("atlas");
         let f = slots[0].clone().unwrap();
         let px = |band: u32| -> [u8; 4] {
             let i = ((f.atlas_y + band * atlas.slot_h) * atlas.width + f.atlas_x) as usize * 4;
@@ -645,5 +801,99 @@ mod tests {
         assert_eq!(px(0), [10, 20, 30, 255]);
         assert_eq!(px(1), [40, 50, 60, 255]);
         assert_eq!(px(2), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn deluxe_packs_right_half() {
+        // One 1x1 face, two rgb style slots + a matching deluxe lump.
+        let mut slots = vec![Some(FaceLightmap {
+            atlas_x: 0,
+            atlas_y: 0,
+            width: 1,
+            height: 1,
+            texturemins: [0, 0],
+            styles: [0, 1, UNUSED_STYLE_ROW, UNUSED_STYLE_ROW],
+            nstyles: 2,
+            block_ofs: 0,
+        })];
+        let data: Vec<u8> = [10u8, 20, 30, 40, 50, 60].to_vec();
+        let lighting = Lighting { data: &data, rgb: true };
+        let deluxe: Vec<u8> = [200u8, 128, 128, 128, 90, 160].to_vec();
+        let atlas = LmAtlas::build(&mut slots, &lighting, Some(&deluxe)).expect("atlas");
+        assert!(atlas.deluxe);
+        assert_eq!(atlas.width, atlas.uv_width * 2);
+        let f = slots[0].clone().unwrap();
+        let px = |band: u32, half: u32| -> [u8; 4] {
+            let i = ((f.atlas_y + band * atlas.slot_h) * atlas.width
+                + f.atlas_x
+                + half * atlas.uv_width) as usize
+                * 4;
+            atlas.pixels[i..i + 4].try_into().unwrap()
+        };
+        // Color half unchanged; direction half mirrors per style slot.
+        assert_eq!(px(0, 0), [10, 20, 30, 255]);
+        assert_eq!(px(0, 1), [200, 128, 128, 255]);
+        assert_eq!(px(1, 1), [128, 90, 160, 255]);
+        // Unused slot: black in both halves.
+        assert_eq!(px(2, 0), [0, 0, 0, 255]);
+        assert_eq!(px(2, 1), [0, 0, 0, 255]);
+        // Mesh UVs address the color half (uv_width, not full width); the
+        // shader's deluxe sample is u * 0.5 + 0.5 — inside the right half.
+        let uv = lm_uv(&f, &atlas, 8.0, 8.0);
+        assert_eq!(uv[0] * atlas.uv_width as f32, f.atlas_x as f32 + 0.5);
+        let du = uv[0] * 0.5 + 0.5;
+        assert!(du > 0.5 && du < 1.0);
+    }
+
+    #[test]
+    fn extra_deluxe_lump_parses_v4_header() {
+        // 124-byte BSP30 header (version 30 + 15 lumps), then the XASH v4
+        // extra header with lump 0 = the deluxemap.
+        let mut bsp = vec![0u8; 124];
+        bsp[0..4].copy_from_slice(&30u32.to_le_bytes());
+        let lump0_ofs = 124 + 8 + 96;
+        let payload = [7u8, 8, 9];
+        let mut extra = Vec::new();
+        extra.extend_from_slice(b"XASH");
+        extra.extend_from_slice(&4u32.to_le_bytes());
+        extra.extend_from_slice(&(lump0_ofs as u32).to_le_bytes());
+        extra.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        extra.extend_from_slice(&[0u8; 4 * 11 * 2]); // remaining 11 lumps
+        bsp.extend_from_slice(&extra);
+        bsp.extend_from_slice(&payload);
+        assert_eq!(extra_deluxe_lump(&bsp), Some(&payload[..]));
+
+        // Wrong version / ident / bounds → None.
+        bsp[124 + 4..124 + 8].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(extra_deluxe_lump(&bsp), None);
+        bsp[124..128].copy_from_slice(b"SPAX");
+        bsp[124 + 4..124 + 8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(extra_deluxe_lump(&bsp), None);
+        bsp[124..128].copy_from_slice(b"XASH");
+        let bad_ofs = (bsp.len() as u32 + 4).to_le_bytes();
+        bsp[128 + 4..128 + 8].copy_from_slice(&bad_ofs);
+        assert_eq!(extra_deluxe_lump(&bsp), None);
+        // No extra header at all.
+        assert_eq!(extra_deluxe_lump(&vec![0u8; 200]), None);
+    }
+
+    #[test]
+    fn deluxe_size_mismatch_is_ignored() {
+        let slots = vec![Some(FaceLightmap {
+            atlas_x: 0,
+            atlas_y: 0,
+            width: 1,
+            height: 1,
+            texturemins: [0, 0],
+            styles: [0, UNUSED_STYLE_ROW, UNUSED_STYLE_ROW, UNUSED_STYLE_ROW],
+            nstyles: 1,
+            block_ofs: 0,
+        })];
+        let data: Vec<u8> = [10u8, 20, 30].to_vec();
+        let lighting = Lighting { data: &data, rgb: true };
+        let mut slots = slots;
+        let atlas = LmAtlas::build(&mut slots, &lighting, Some(&[1u8, 2])).expect("atlas");
+        assert!(!atlas.deluxe);
+        assert_eq!(atlas.uv_width, atlas.width);
     }
 }

@@ -91,6 +91,7 @@ pub struct StudioResolved {
 
 pub mod components;
 pub mod sequence_meta;
+pub mod weights;
 
 /// One skeleton bone, in MDL order.
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +146,10 @@ pub struct StudioModelData {
     pub bodyparts: Vec<StudioBodypart>,
     /// Skin-family remap rows (`numskinfamilies × numskinref` texture indices).
     pub skins: Vec<Vec<u16>>,
+    /// True when the file carries PrimeXT bone weights
+    /// (`STUDIO_HAS_BONEWEIGHTS`); its vertex positions and normals are
+    /// then already compiled into model space.
+    pub weighted: bool,
     /// Skeleton in MDL order.
     pub bones: Vec<StudioBone>,
     /// Sequences in MDL order.
@@ -525,6 +530,7 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
         return Err(rd.err(format!("unsupported studio version {version}, expected 10")));
     }
 
+    let weighted = rd.u32(weights::HDR_FLAGS)? & weights::STUDIO_HAS_BONEWEIGHTS != 0;
     let num_bones = rd.u32(HDR_NUM_BONES)? as usize;
     let bone_index = rd.u32(HDR_BONE_INDEX)? as usize;
     let num_textures = rd.u32(HDR_NUM_TEXTURES)? as usize;
@@ -843,19 +849,25 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
                     )));
                 }
             }
+            // Weighted models compile vertices and normals into model space
+            // already; only the static +90° yaw remains to apply.
             let mut positions = Vec::with_capacity(numverts);
             for v in 0..numverts {
-                positions.push(static_model_basis(transform_point(
-                    &bone_for(vertinfo[v]),
-                    f32x3(&vert_data[v * 12..v * 12 + 12]),
-                )));
+                let p = f32x3(&vert_data[v * 12..v * 12 + 12]);
+                positions.push(static_model_basis(if weighted {
+                    p
+                } else {
+                    transform_point(&bone_for(vertinfo[v]), p)
+                }));
             }
             let mut normals = Vec::with_capacity(numnorms);
             for n in 0..numnorms {
-                normals.push(static_model_basis(rotate_vector(
-                    &bone_for(norminfo[n]),
-                    f32x3(&norm_data[n * 12..n * 12 + 12]),
-                )));
+                let nrm = f32x3(&norm_data[n * 12..n * 12 + 12]);
+                normals.push(static_model_basis(if weighted {
+                    nrm
+                } else {
+                    rotate_vector(&bone_for(norminfo[n]), nrm)
+                }));
             }
             let mesh_span = rd.span(
                 meshindex as usize,
@@ -971,6 +983,7 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
     }
 
     Ok(StudioModelData {
+        weighted,
         textures,
         parts,
         bodyparts: bodyparts_raw
@@ -1376,6 +1389,7 @@ mod tests {
             return;
         };
         let data = load(dir.join("clock.mdl")).expect("clock.mdl parses");
+        assert!(!data.weighted, "classic model must stay unweighted");
         assert_eq!(data.textures.len(), 1);
         let tex = &data.textures[0];
         assert_eq!(tex.name, "clock.bmp");
@@ -1533,6 +1547,7 @@ mod tests {
             // alternate family remaps ref 0 to texture 2.
             skins: vec![vec![0, 1], vec![2, 1]],
             bones: Vec::new(),
+            weighted: false,
             sequences: Vec::new(),
         };
 

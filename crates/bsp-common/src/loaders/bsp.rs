@@ -16,8 +16,10 @@ use crate::visual::{texture_rgba, world_visual};
 /// `#tex:<name>` / `#lightmap:world` / `#lightstyles` → texture payloads
 /// for material props: WAD albedo as sRGB colour
 /// ([`TextureImage::Rgba`]), lightmap atlas and lightstyle rows as linear
-/// data ([`TextureImage::RgbaLinear`]). Stateless — re-parses per call (the
-/// host cache may evict and re-ask).
+/// data ([`TextureImage::RgbaLinear`]). With a validated XASH deluxemap the
+/// lightmap atlas is the single combined resource: color left half, direction
+/// right half. Stateless — re-parses per call (the host cache may evict and
+/// re-ask).
 pub fn register_bsp_loader(api: &EngineApi) -> Result<(), String> {
     api.resources.register_loader(
         "bsp",

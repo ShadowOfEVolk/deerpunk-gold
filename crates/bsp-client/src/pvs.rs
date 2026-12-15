@@ -185,6 +185,7 @@ impl WorldPvs {
         MeshGroup {
             first_index,
             index_count,
+            vertex_offset: 0,
             material,
             bounds_min,
             bounds_max,

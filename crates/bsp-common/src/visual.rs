@@ -90,6 +90,10 @@ pub struct WorldVisual {
     pub style_curves: Vec<Vec<u8>>,
     /// Vertical UV stride between a face's stacked style slots (always 0.25).
     pub tile_slot_stride_v: f32,
+    /// The lightmap atlas packs XASH deluxemap direction data in its right
+    /// half (mesh UVs unchanged; the shader samples `uv * 0.5` for color and
+    /// `uv * 0.5 + 0.5` for direction). Drives the material's `_Deluxe` prop.
+    pub deluxe: bool,
 }
 
 /// Build the full BSP visual: per-(model, texture) meshes + lightmap atlas +
@@ -158,7 +162,16 @@ fn wad_files_for(bsp_path: &Path, data: &[u8]) -> Vec<wad::WadFile> {
 pub fn world_visual(bsp_path: &Path) -> Result<WorldVisual, String> {
     let data = std::fs::read(bsp_path).map_err(|e| format!("{}: {e}", bsp_path.display()))?;
     let wads = wad_files_for(bsp_path, &data);
-    world_visual_from_bytes(&data, &wads).map_err(|e| format!("{}: {e}", bsp_path.display()))
+    // Deluxemap source, in Xash order: the BSP's XASH v4 extra lump 0, else
+    // a `.dlit` sidecar beside the map (old external method).
+    let deluxe_bytes = lightmap::extra_deluxe_lump(&data)
+        .map(<[u8]>::to_vec)
+        .or_else(|| {
+            let p = bsp_path.with_extension("dlit");
+            std::fs::read(&p).ok().inspect(|_| log::info!("[gold-bsp] using sidecar {}", p.display()))
+        });
+    world_visual_from_bytes(&data, &wads, deluxe_bytes.as_deref())
+        .map_err(|e| format!("{}: {e}", bsp_path.display()))
 }
 
 /// Legacy wrapper kept for existing callers (`#mesh:0`, tests): all
@@ -403,7 +416,11 @@ pub(crate) fn walk_bsp_faces(
 }
 
 /// Build the whole visual from raw BSP bytes.
-fn world_visual_from_bytes(data: &[u8], wads: &[wad::WadFile]) -> Result<WorldVisual, String> {
+fn world_visual_from_bytes(
+    data: &[u8],
+    wads: &[wad::WadFile],
+    deluxe_bytes: Option<&[u8]>,
+) -> Result<WorldVisual, String> {
     let lumps = bsp_header(data)?;
     let tex_lump = tex_lump_bytes(data, lumps[LUMP_TEXTURES]);
     let lighting_bytes = tex_lump_bytes(data, lumps[LUMP_LIGHTING]);
@@ -489,7 +506,7 @@ fn world_visual_from_bytes(data: &[u8], wads: &[wad::WadFile]) -> Result<WorldVi
     // `build_lightmaps` runs to the end of the lighting lump; only the map's
     // very last lit face lacks a next-face measurement (keeps its projected
     // tile, as any tail face did before).
-    let (lm_slots, lm_atlas) = build_lightmaps(&walk, lighting_bytes);
+    let (lm_slots, lm_atlas) = build_lightmaps(&walk, lighting_bytes, deluxe_bytes);
 
     // --- mesh assembly: leaf groups append into the ONE worldspawn mesh
     // (each records its index range + bbox — the `MultiMesh3D` group
@@ -690,6 +707,7 @@ fn world_visual_from_bytes(data: &[u8], wads: &[wad::WadFile]) -> Result<WorldVi
     let style_curves = lightmap::default_style_curves();
     let tick0: Vec<u8> = style_curves.iter().map(|c| c[0]).collect();
 
+    let deluxe = lm_atlas.as_ref().map_or(false, |a| a.deluxe);
     Ok(WorldVisual {
         groups: tex_groups,
         world_mesh,
@@ -704,6 +722,7 @@ fn world_visual_from_bytes(data: &[u8], wads: &[wad::WadFile]) -> Result<WorldVi
         lightstyles: lightmap::values_texture(&tick0),
         style_curves,
         tile_slot_stride_v: 0.25,
+        deluxe,
     })
 }
 
@@ -924,15 +943,16 @@ pub(crate) fn measure_lightmaps<'a>(
 
 /// Lightmap stage part 2: pack the measured per-face slots into the band
 /// atlas (`None` for a map without a lighting lump — all slots `None`).
-fn build_lightmaps(
+fn build_lightmaps<'a>(
     walk: &[WalkFace],
-    lighting_bytes: &[u8],
+    lighting_bytes: &'a [u8],
+    deluxe_bytes: Option<&'a [u8]>,
 ) -> (
     Vec<Option<lightmap::FaceLightmap>>,
     Option<lightmap::LmAtlas>,
 ) {
     let (mut slots, lighting) = measure_lightmaps(walk, lighting_bytes);
-    let atlas = lighting.and_then(|l| lightmap::LmAtlas::build(&mut slots, &l));
+    let atlas = lighting.and_then(|l| lightmap::LmAtlas::build(&mut slots, &l, deluxe_bytes));
     (slots, atlas)
 }
 

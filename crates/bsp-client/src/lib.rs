@@ -11,9 +11,11 @@
 pub mod brush;
 pub mod collider;
 pub mod pvs;
+pub mod sidecars;
 pub mod world;
 
 pub use brush::{brush_props_json, ensure_brush_material, BrushMaterialCache, BrushShaderKind};
 pub use collider::{ensure_map_colliders, release_map_colliders, MapColliderState};
 pub use pvs::WorldPvs;
+pub use sidecars::{SidecarIndex, SidecarSet};
 pub use world::{spawn_brush_children, upload_world, BrushGroup, BspBuild};

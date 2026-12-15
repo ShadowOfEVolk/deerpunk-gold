@@ -43,8 +43,13 @@ pub struct BrushStyle {
 /// without `rendermode` don't either. Stateless: re-reads the file per
 /// call, like the other loaders.
 pub fn map_brush_styles(bsp_path: &Path) -> Result<HashMap<u32, BrushStyle>, String> {
-    Ok(map_entities(bsp_path)?
-        .into_iter()
+    Ok(brush_styles(&map_entities(bsp_path)?))
+}
+
+/// Extract submodel styles from a lump already loaded for other consumers.
+pub fn brush_styles(entities: &[EntityKv]) -> HashMap<u32, BrushStyle> {
+    entities
+        .iter()
         .filter_map(|kv| {
             // `model` = `*<index>`; anything else (worldspawn, path-model
             // entities) isn't a brush submodel.
@@ -62,7 +67,7 @@ pub fn map_brush_styles(bsp_path: &Path) -> Result<HashMap<u32, BrushStyle>, Str
                 },
             ))
         })
-        .collect())
+        .collect()
 }
 
 /// Raw dmodel bounds of every BSP model (worldspawn included), indexed by

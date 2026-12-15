@@ -439,6 +439,7 @@ pub fn load_studio_model(
                         table.push(MeshGroup {
                             first_index,
                             index_count,
+                            vertex_offset: 0,
                             material: mats[level],
                             // Model-space: the engine bakes the boxes to
                             // world with the entity's transform.

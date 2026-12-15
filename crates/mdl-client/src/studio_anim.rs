@@ -8,9 +8,16 @@
 //! Differences from the static path (`crate::visual::load_studio_model`):
 //!
 //! * Vertex buffer is the 64-byte `legacy_skinned` layout
-//!   (position/normal/uv + joints uint4 + weights float4). `JOINTS_0` is the
-//!   bone index from the submodel vertinfo; weights `(1,0,0,0)` — the MDL
-//!   binding is rigid, one bone per vertex.
+//!   (position/normal/uv + joints uint4 + weights float4). Rigid MDLs bind
+//!   one bone per vertex (`JOINTS_0` from the submodel vertinfo, weights
+//!   `(1,0,0,0)`). PrimeXT weighted MDLs (`STUDIO_HAS_BONEINFO` +
+//!   `STUDIO_HAS_BONEWEIGHTS` header flags) carry four normalized
+//!   joint/weight pairs per vertex/normals (`blendvertinfoindex` /
+//!   `blendnorminfoindex`) and the true inverse bind
+//!   (`mstudioboneinfo_t.poseToBone`); their stored vertices/normals are
+//!   already in MODEL space (pre-skinned), so the rest-world bake is skipped
+//!   and the palette is `pose ∘ poseToBone` — one transform, no double
+//!   application (see `gold_mdl_common::weights`).
 //! * Positions/normals are built from the RAW file data in model space
 //!   WITHOUT the temporary +90° yaw the static parser bakes into the vertices
 //!   (`[-y, x, z]`). No yaw compensation is needed in the skeleton root/entity
@@ -54,6 +61,7 @@ use deerpunk_engine_sdk::engine::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use gold_mdl_common::components::StudioAnim;
+use gold_mdl_common::weights::{self, Influence, STUDIO_HAS_BONEINFO, STUDIO_HAS_BONEWEIGHTS};
 use gold_mdl_common::{STUDIO_NF_ADDITIVE, STUDIO_NF_UV_COORDS};
 
 use crate::visual::StudioVisual;
@@ -96,6 +104,10 @@ const HDR_SKIN_INDEX: usize = 200;
 const HDR_NUM_BODYPARTS: usize = 204;
 const HDR_BODYPART_INDEX: usize = 208;
 const HEADER_SIZE: usize = 244;
+/// `studiohdr_t.flags` @136: PrimeXT weighted-skinning extensions
+/// ([`STUDIO_HAS_BONEINFO`] / [`STUDIO_HAS_BONEWEIGHTS`], from
+/// `gold_mdl_common::weights`).
+const HDR_FLAGS: usize = weights::HDR_FLAGS;
 
 const BONE_SIZE: usize = 112; // name[32] parent flags ctrl[6] value[6] scale[6]
 const TEXTURE_SIZE: usize = 80; // name[64] flags width height index
@@ -112,6 +124,23 @@ const SKINNED_STRIDE: usize = 64;
 const SEQ_FADE_SECONDS: f32 = 0.15;
 
 type Matrix3x4 = [[f32; 4]; 3];
+
+const IDENTITY_3X4: Matrix3x4 = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+];
+
+/// One vertex in the space the clip pose acts on, for the sole-lift
+/// measurement (see `build_clip_keys`).
+enum SoleVert {
+    /// Rigid: bone index + vertex in the bone's LOCAL space (rest-world
+    /// inverse applied to the parsed vertex).
+    Rigid(usize, [f32; 3]),
+    /// Weighted: vertex in MODEL space (the file stores it pre-skinned),
+    /// blended through the file poseToBone matrices.
+    Weighted([f32; 3], [u8; 4], [f32; 4]),
+}
 
 // --- raw .mdl: bones + sequences + skinned meshes --------------------------
 
@@ -136,9 +165,9 @@ struct MdlBone {
 }
 
 /// One bone of a CPU-sampled skeleton pose: topology + clip-local transform.
-pub struct PosedBone {
+pub struct PosedBone<'a> {
     /// Bone name from the file (match case-insensitively).
-    pub name: String,
+    pub name: &'a str,
     /// Parent bone index, `-1` = root.
     pub parent: i16,
     /// Local translation in the parent's frame at the sampled clip time.
@@ -165,12 +194,20 @@ pub struct MdlSeq {
 }
 
 struct SubModel {
-    /// Bone of each vertex (vertinfo).
+    /// Bone of each vertex (vertinfo). Unused when `blend` is set (rigid
+    /// fallback only — the GPU path always takes `blend` for a weighted
+    /// submodel).
     vertinfo: Vec<u8>,
-    /// Vertices/normals baked with the bone rest pose, WITHOUT +90° yaw.
+    /// Vertices/normals baked with the bone rest pose (WITHOUT +90° yaw) for
+    /// rigid submodels; already in MODEL space for weighted ones (no bake —
+    /// the file stores pre-skinned positions).
     verts: Vec<[f32; 3]>,
     norms: Vec<[f32; 3]>,
     meshes: Vec<RawMesh>,
+    /// Weighted submodel: (vertex, normal) influences
+    /// (`blendvertinfoindex`/`blendnorminfoindex`), normalized to sum 1,
+    /// unused joints zero. `None` — rigid (vertinfo binds one bone).
+    blend: Option<(Vec<Influence>, Vec<Influence>)>,
 }
 
 struct RawMesh {
@@ -198,6 +235,7 @@ struct Bodypart {
 
 /// Everything the skinned path needs from one .mdl.
 struct MdlAnim {
+    inverse_bind: Option<Vec<Matrix3x4>>,
     bones: Vec<MdlBone>,
     sequences: Vec<MdlSeq>,
     /// Skin-family rows (texture-index remaps).
@@ -406,6 +444,15 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
         return Err(rd.err(format!("unsupported studio version {version}, expected 10")));
     }
 
+    let flags = rd.u32(HDR_FLAGS)?;
+    // Weighted skinning needs BOTH PrimeXT bits: bone weights without the
+    // boneinfo (poseToBone inverse bind) array cannot be skinned.
+    let weighted = flags & STUDIO_HAS_BONEWEIGHTS != 0;
+    if weighted && flags & STUDIO_HAS_BONEINFO == 0 {
+        return Err(rd.err(
+            "STUDIO_HAS_BONEWEIGHTS without STUDIO_HAS_BONEINFO (no poseToBone inverse bind)",
+        ));
+    }
     let num_bones = rd.u32(HDR_NUM_BONES)? as usize;
     let bone_index = rd.u32(HDR_BONE_INDEX)? as usize;
     let num_seq = rd.u32(HDR_NUM_SEQ)? as usize;
@@ -562,7 +609,9 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
         let width = u32::from_le_bytes(tex_span[base + 68..base + 72].try_into().unwrap());
         let height = u32::from_le_bytes(tex_span[base + 72..base + 76].try_into().unwrap());
         tex_sizes.push((width, height));
-        tex_flags.push(u32::from_le_bytes(tex_span[base + 64..base + 68].try_into().unwrap()));
+        tex_flags.push(u32::from_le_bytes(
+            tex_span[base + 64..base + 68].try_into().unwrap(),
+        ));
     }
 
     // --- skin families ------------------------------------------------------
@@ -597,6 +646,17 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
 
     // Built before the bodypart loop so the loop can push into it directly.
     let mut mdl = MdlAnim {
+        inverse_bind: if weighted {
+            Some(
+                (0..num_bones)
+                    .map(|i| {
+                        weights::inverse_bind(bytes, i)?.ok_or_else(|| rd.err("missing poseToBone"))
+                    })
+                    .collect::<Result<_, _>>()?,
+            )
+        } else {
+            None
+        },
         bones,
         sequences,
         skins,
@@ -681,8 +741,34 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                     )));
                 }
             }
+            // PrimeXT weighted submodel: per-vertex/normal four-joint
+            // influences; the stored vertices/normals are already in model
+            // space (pre-skinned) — the rest-world bake below must be
+            // skipped, or every vertex would be double-transformed.
+            let blend = if weighted {
+                let model_offset = model_index as usize + mbase;
+                let vinfl = weights::influences(bytes, model_offset, false)?;
+                let ninfl = weights::influences(bytes, model_offset, true)?;
+                let (vinfl, ninfl) = match (vinfl, ninfl) {
+                    (Some(v), Some(n)) => (v, n),
+                    _ => return Err(rd.err(format!(
+                        "bodypart {i} submodel {m}: weighted model has no blend vertex/normal info"
+                    ))),
+                };
+                if vinfl.len() != numverts || ninfl.len() != numnorms {
+                    return Err(rd.err(format!(
+                        "bodypart {i} submodel {m}: blend info {}v/{}n vs {numverts} verts/{numnorms} norms",
+                        vinfl.len(),
+                        ninfl.len()
+                    )));
+                }
+                Some((vinfl, ninfl))
+            } else {
+                None
+            };
             // Vertices/normals in the rest pose of the matching bone — as in
             // gold-mdl-common, but WITHOUT the final [-y, x, z] (+90° yaw).
+            // Weighted submodels skip the bake (see `blend` above).
             let vert_data = rd.span(
                 vertindex as usize,
                 numverts * 12,
@@ -696,10 +782,11 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                     f32::from_le_bytes(raw[4..8].try_into().unwrap()),
                     f32::from_le_bytes(raw[8..12].try_into().unwrap()),
                 ];
-                verts.push(transform_point(
-                    &mdl.bones[vertinfo[v] as usize].world,
-                    [x, y, z],
-                ));
+                verts.push(if blend.is_some() {
+                    [x, y, z]
+                } else {
+                    transform_point(&mdl.bones[vertinfo[v] as usize].world, [x, y, z])
+                });
             }
             let norm_data = rd.span(
                 normindex as usize,
@@ -714,7 +801,11 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                     f32::from_le_bytes(raw[4..8].try_into().unwrap()),
                     f32::from_le_bytes(raw[8..12].try_into().unwrap()),
                 ];
-                norms.push(rotate_vector(&mdl.bones[norminfo[n] as usize].world, [x, y, z]));
+                norms.push(if blend.is_some() {
+                    [x, y, z]
+                } else {
+                    rotate_vector(&mdl.bones[norminfo[n] as usize].world, [x, y, z])
+                });
             }
             let mesh_span = rd.span(
                 meshindex as usize,
@@ -772,6 +863,7 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                 verts,
                 norms,
                 meshes,
+                blend,
             });
         }
         mdl.bodyparts.push(Bodypart {
@@ -957,14 +1049,28 @@ fn build_clip_keys(mdl: &MdlAnim, data: &[u8], seq: usize) -> Option<(f32, u32, 
                 concat_transforms(&rest_hl[bone.parent as usize], &local)
             });
         }
-        let mut raw: Vec<(usize, [f32; 3])> = Vec::new();
+        // Every vertex in the space the clip pose acts on (AUTHORED model
+        // space, no canon/lift): rigid — the bone-local raw (rest-world
+        // inverse applied to the parsed vertex); weighted — the file vertex
+        // is already model space, the pose blends through the file
+        // poseToBone matrices (`SoleVert::Weighted`).
+        let mut raw: Vec<SoleVert> = Vec::new();
         for bp in &mdl.bodyparts {
             for model in &bp.models {
-                for (v, &bone) in model.verts.iter().zip(&model.vertinfo) {
-                    raw.push((
-                        bone as usize,
-                        transform_point(&invert_rigid(&rest_hl[bone as usize]), *v),
-                    ));
+                match &model.blend {
+                    Some((vinfl, _)) => {
+                        for (v, inf) in model.verts.iter().zip(vinfl) {
+                            raw.push(SoleVert::Weighted(*v, inf.joints, inf.weights));
+                        }
+                    }
+                    None => {
+                        for (v, &bone) in model.verts.iter().zip(&model.vertinfo) {
+                            raw.push(SoleVert::Rigid(
+                                bone as usize,
+                                transform_point(&invert_rigid(&rest_hl[bone as usize]), *v),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -980,9 +1086,22 @@ fn build_clip_keys(mdl: &MdlAnim, data: &[u8], seq: usize) -> Option<(f32, u32, 
                     concat_transforms(&locals[bone.parent as usize], &local)
                 });
             }
+            if let Some(bind) = &mdl.inverse_bind {
+                for (pose, inv) in locals.iter_mut().zip(bind) {
+                    *pose = concat_transforms(pose, inv);
+                }
+            }
             let lo = raw
                 .iter()
-                .map(|(b, p)| transform_point(&locals[*b], *p)[2])
+                .map(|r| match r {
+                    SoleVert::Rigid(b, p) => transform_point(&locals[*b], *p)[2],
+                    SoleVert::Weighted(p, joints, ws) => joints
+                        .iter()
+                        .zip(ws)
+                        .filter(|(_, w)| **w > 0.0)
+                        .map(|(&j, w)| w * transform_point(&locals[j as usize], *p)[2])
+                        .sum::<f32>(),
+                })
                 .fold(f32::INFINITY, f32::min);
             sole.push(lo);
         }
@@ -1191,7 +1310,10 @@ fn destroy_entry(api: &EngineApi, models: &mut HashMap<ModelKey, ModelAnim>, ent
 impl AnimState {
     /// Retain the ancestry and clip keys of one named joint for CPU attachment sampling.
     pub fn with_socket(joint: &'static str) -> Self {
-        Self { socket_joint: Some(joint), ..Self::default() }
+        Self {
+            socket_joint: Some(joint),
+            ..Self::default()
+        }
     }
 
     /// Model-local pose at the current palette clocks. Call before changing
@@ -1201,7 +1323,10 @@ impl AnimState {
         let socket = self.models.get(&entry.key)?.socket.as_ref()?;
         let world = &api.client_world;
         let player = world.get(entity, AnimationPlayer::index())?;
-        let overrides = world.get(entity, deerpunk_engine_sdk::engine::components::PoseOverride::index());
+        let overrides = world.get(
+            entity,
+            deerpunk_engine_sdk::engine::components::PoseOverride::index(),
+        );
         socket.pose(&player, overrides.as_ref())
     }
 
@@ -1266,7 +1391,12 @@ impl AnimState {
     /// engine palette is (`root_canon` applied; the engine interpolates between
     /// the same integer keys, so this is the pose at the nearest key frame).
     /// `None` — no entry / bad sequence.
-    pub fn posed_skeleton(&self, e: EntityId, clip: u8, time: f32) -> Option<Vec<PosedBone>> {
+    pub fn posed_skeleton(
+        &self,
+        e: EntityId,
+        clip: u8,
+        time: f32,
+    ) -> Option<impl Iterator<Item = PosedBone<'_>>> {
         let key = &self.entries.get(&e)?.key;
         let model = self.models.get(key)?;
         let s = model.mdl.sequences.get(clip as usize)?;
@@ -1274,15 +1404,21 @@ impl AnimState {
             return None;
         }
         let frame = ((time.max(0.0) * s.fps) as u32).min(s.numframes.saturating_sub(1));
-        let locals = posed_locals_at(&model.mdl, &model.data, clip as usize, frame);
-        Some(
-            model.mdl.bones.iter().enumerate().map(|(i, bone)| PosedBone {
-                name: bone.name.clone(),
+        Some(model.mdl.bones.iter().enumerate().map(move |(i, bone)| {
+            let v = sample_bone_value(&model.data, s, bone, i, frame);
+            let mut quat = angle_quaternion([v[3], v[4], v[5]]);
+            let mut pos = [v[0], v[1], v[2]];
+            if i == 0 && model.mdl.root_canon {
+                quat = quat_mul(RZ90_QUAT, quat);
+                pos = [-v[1], v[0], v[2]];
+            }
+            PosedBone {
+                name: &bone.name,
                 parent: bone.parent,
-                pos: locals[i].0,
-                quat: locals[i].1,
-            }).collect(),
-        )
+                pos,
+                quat,
+            }
+        }))
     }
 
     /// This entity's per-sequence (clip handle, looping) table, or `None` when
@@ -1637,6 +1773,7 @@ fn ensure_model<'a>(
                         joints: 0,
                         clips: Vec::new(),
                         mdl: MdlAnim {
+                            inverse_bind: None,
                             bones: Vec::new(),
                             sequences: Vec::new(),
                             skins: Vec::new(),
@@ -1831,33 +1968,6 @@ fn posed_look_joints_at(
     ))
 }
 
-/// Clip-local (pos, quat) of EVERY bone at `(seq, frame)`, built exactly as
-/// [`posed_look_joints_at`] builds its chain locals (root canonicalization for
-/// `player_frame` rigs); callers compose the world chain top-down. MDL order =
-/// parents first.
-fn posed_locals_at(
-    mdl: &MdlAnim,
-    data: &[u8],
-    seq: usize,
-    frame: u32,
-) -> Vec<([f32; 3], [f32; 4])> {
-    let s = &mdl.sequences[seq];
-    mdl.bones
-        .iter()
-        .enumerate()
-        .map(|(i, bone)| {
-            let v = sample_bone_value(data, s, bone, i, frame);
-            let mut q = angle_quaternion([v[3], v[4], v[5]]);
-            let (mut tx, ty, tz) = (v[0], v[1], v[2]);
-            if i == 0 && mdl.root_canon {
-                // Same player_frame canonicalization as [`build_clip_keys`].
-                q = quat_mul(RZ90_QUAT, q);
-                tx = -v[1];
-            }
-            ([tx, ty, tz], q)
-        })
-        .collect()
-}
 /// Torso twist chain of a biped: the pelvis (the bone that roots BOTH legs)
 /// up to the last spine bone below the neck, root→head order, plus the
 /// head/neck look pair. Each joint carries the model-up axis in its parent
@@ -1971,32 +2081,22 @@ fn build_model(
         return Err("skeleton_build failed (see engine log)".into());
     }
 
-    // --- inverse-bind palette: inverse(world_rest(j)) in MDL order ---------
-    // (the bind-pose palette = identity: pose × IB = I, the raw vertices
-    // render in the rest pose before playback starts.)
-    let mut inverse_binds: Vec<Mat4> = Vec::with_capacity(joints);
-    for bone in &mdl.bones {
-        // Matrix3x4 (row-major, column-vector) → glam Mat4 (columns).
-        let m = Mat4::from_cols_array(&[
-            bone.world[0][0],
-            bone.world[1][0],
-            bone.world[2][0],
-            0.0,
-            bone.world[0][1],
-            bone.world[1][1],
-            bone.world[2][1],
-            0.0,
-            bone.world[0][2],
-            bone.world[1][2],
-            bone.world[2][2],
-            0.0,
-            bone.world[0][3],
-            bone.world[1][3],
-            bone.world[2][3],
-            1.0,
-        ]);
-        inverse_binds.push(m.inverse());
-    }
+    // --- inverse-bind palette ----------------------------------------------
+    // PrimeXT weighted model: the file carries the TRUE inverse bind
+    // (`mstudioboneinfo_t.poseToBone`) — use it verbatim. The rest-world
+    // inverse would double-transform the pre-skinned stored vertices (at the
+    // bind pose, pose ∘ poseToBone = I leaves them untouched). The
+    // player_frame Rz(+90°) is carried by the clip root keys (pose), not by
+    // the palette — one F, no double rotation. Unweighted: inverse
+    // (world_rest(j)) in MDL order (the bind-pose palette = identity).
+    let inverse_binds: Vec<_> = match &mdl.inverse_bind {
+        Some(bind) => bind.iter().map(to_mat4).collect(),
+        None => mdl
+            .bones
+            .iter()
+            .map(|b| to_mat4(&b.world).inverse())
+            .collect(),
+    };
     let bind = api.anim.bind_set(&inverse_binds);
     if bind == 0 {
         api.anim.skeleton_free(skeleton);
@@ -2014,7 +2114,12 @@ fn build_model(
             (handle != 0).then_some((handle, duration, keys))
         });
         if let Some(socket) = &mut socket {
-            socket.push_clip(seq.fps, built.as_ref().map(|(_, duration, keys)| (*duration, keys.as_slice())));
+            socket.push_clip(
+                seq.fps,
+                built
+                    .as_ref()
+                    .map(|(_, duration, keys)| (*duration, keys.as_slice())),
+            );
         }
         match built {
             Some((handle, _, _)) => clips.push((handle, seq.looping)),
@@ -2048,6 +2153,36 @@ fn build_model(
         visual: None,
         refs: 0,
     })
+}
+
+/// Matrix3x4 (row-major, column-vector) → glam Mat4 (columns).
+fn to_mat4(m: &Matrix3x4) -> Mat4 {
+    Mat4::from_cols_array(&[
+        m[0][0], m[1][0], m[2][0], 0.0, //
+        m[0][1], m[1][1], m[2][1], 0.0, //
+        m[0][2], m[1][2], m[2][2], 0.0, //
+        m[0][3], m[1][3], m[2][3], 1.0,
+    ])
+}
+
+/// Rigid binding lookup (vertinfo bone `i` → joints `[i,0,0,0]`, weights
+/// `(1,0,0,0)`) — the same packing as a weighted file, one table.
+fn rigid_influence(bone: u8) -> Influence {
+    Influence {
+        joints: [bone, 0, 0, 0],
+        weights: [1.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// 32 bytes of JOINTS_0/WEIGHTS_0 for the 64-byte `legacy_skinned` layout:
+/// four u32 joint indices and four normalized weight floats.
+fn skinning_bytes(inf: &Influence) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (k, w) in inf.weights.iter().enumerate() {
+        out[k * 4..k * 4 + 4].copy_from_slice(&u32::from(inf.joints[k]).to_le_bytes());
+        out[16 + k * 4..20 + k * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
 }
 
 /// Authored attachment offset and its pose in the baked static-mesh basis.
@@ -2107,7 +2242,7 @@ fn build_model_visual(
     // lives in the clip root keys) — consistent with the rest/clip
     // canonicalization ([`normalize_player_rig`]).
     let bake = |[x, y, z]: [f32; 3]| -> [f32; 3] {
-        if player_frame {
+        if player_frame && mdl.inverse_bind.is_none() {
             [-y, x, z]
         } else {
             [x, y, z]
@@ -2176,7 +2311,18 @@ fn build_model_visual(
                         let (vi, ni, s, t) = mesh.corners[ci];
                         let p = bake(sub.verts[vi as usize]);
                         let n = bake(sub.norms[ni as usize]);
-                        let joint = sub.vertinfo[vi as usize] as u32;
+                        // JOINTS_0/WEIGHTS_0: weighted submodels carry the
+                        // file blend info (four joints, normalized weights);
+                        // rigid ones bind the single vertinfo bone. The
+                        // normal index may pick a normal with different blend
+                        // bones than the vertex (separate blendnorminfo) —
+                        // the GPU path transforms it with the vertex's
+                        // palette (standard single-matrix skinning; on
+                        // well-authored files the two agree).
+                        let skinning = match &sub.blend {
+                            Some((vinfl, _)) => skinning_bytes(&vinfl[vi as usize]),
+                            None => skinning_bytes(&rigid_influence(sub.vertinfo[vi as usize])),
+                        };
                         vertex_bytes.extend_from_slice(&p[0].to_le_bytes());
                         vertex_bytes.extend_from_slice(&p[1].to_le_bytes());
                         vertex_bytes.extend_from_slice(&p[2].to_le_bytes());
@@ -2192,15 +2338,7 @@ fn build_model_visual(
                         };
                         vertex_bytes.extend_from_slice(&u.to_le_bytes());
                         vertex_bytes.extend_from_slice(&v.to_le_bytes());
-                        // JOINTS_0 = the vertex bone (vertinfo), weights (1,0,0,0).
-                        vertex_bytes.extend_from_slice(&joint.to_le_bytes());
-                        vertex_bytes.extend_from_slice(&0u32.to_le_bytes());
-                        vertex_bytes.extend_from_slice(&0u32.to_le_bytes());
-                        vertex_bytes.extend_from_slice(&0u32.to_le_bytes());
-                        vertex_bytes.extend_from_slice(&1.0f32.to_le_bytes());
-                        vertex_bytes.extend_from_slice(&0.0f32.to_le_bytes());
-                        vertex_bytes.extend_from_slice(&0.0f32.to_le_bytes());
-                        vertex_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+                        vertex_bytes.extend_from_slice(&skinning);
                         for k in 0..3 {
                             mmin[k] = mmin[k].min(p[k]);
                             mmax[k] = mmax[k].max(p[k]);
@@ -2249,6 +2387,7 @@ fn build_model_visual(
                         groups.push(MeshGroup {
                             first_index,
                             index_count,
+                            vertex_offset: 0,
                             material: MaterialHandle(mat),
                             // Shared conservative model box: bodyparts deform
                             // with the pose, the per-part rest-AABB is not honest.
@@ -2897,21 +3036,52 @@ mod tests {
             normalize_player_rig(&mut mdl, &bytes);
             let lift = mdl.root_z_lift;
             assert!(lift > 30.0, "{label}: lift {lift}");
-            // Mesh vertices: parse lifts the file (bone) coordinates into the
-            // bind world, the bake rotates [-y, x, z] — that is the palette
-            // input. The canonicalized Xash needs the file coordinates
-            // (inverse HL-rest).
-            let mut verts: Vec<(usize, [f32; 3], [f32; 3])> = Vec::new();
+            // Weighted submodels (PrimeXT re-authors): the file vertex is
+            // already model space and the reference blends through the file
+            // poseToBone (the ground truth the Xash GPU path reads — the
+            // composition math below stays independent). Rigid: parse lifts
+            // the file (bone) coordinates into the bind world, the bake
+            // rotates [-y, x, z] — that is the palette input; the
+            // canonicalized Xash needs the file coordinates (inverse HL-rest).
+            enum RefVert {
+                Rigid(usize, [f32; 3], [f32; 3]),
+                Weighted([f32; 3], [u8; 4], [f32; 4]),
+            }
+            let mut verts: Vec<RefVert> = Vec::new();
             for bp in &mdl.bodyparts {
                 for model in &bp.models {
-                    for (v, &bone) in model.verts.iter().zip(&model.vertinfo) {
-                        let b = bone as usize;
-                        let raw = transform_point(&invert_rigid(&rest_hl[b]), *v);
-                        verts.push((b, [-v[1], v[0], v[2]], raw));
+                    match &model.blend {
+                        Some((vinfl, _)) => {
+                            for (v, inf) in model.verts.iter().zip(vinfl) {
+                                verts.push(RefVert::Weighted(*v, inf.joints, inf.weights));
+                            }
+                        }
+                        None => {
+                            for (v, &bone) in model.verts.iter().zip(&model.vertinfo) {
+                                let b = bone as usize;
+                                let raw = transform_point(&invert_rigid(&rest_hl[b]), *v);
+                                verts.push(RefVert::Rigid(b, [-v[1], v[0], v[2]], raw));
+                            }
+                        }
                     }
                 }
             }
             assert!(!verts.is_empty(), "{label}: no vertices");
+            let any_weighted = mdl
+                .bodyparts
+                .iter()
+                .any(|bp| bp.models.iter().any(|m| m.blend.is_some()));
+            let ibt: Vec<Matrix3x4> = if !any_weighted {
+                Vec::new()
+            } else {
+                (0..mdl.bones.len())
+                    .map(|i| {
+                        weights::inverse_bind(&bytes, i)
+                            .expect("boneinfo")
+                            .expect("poseToBone")
+                    })
+                    .collect()
+            };
             let mut worst_palette = (0.0_f32, String::new());
             let mut worst_vertex = (0.0_f32, String::new());
             let mut worst_sole = 0.0_f32;
@@ -2942,7 +3112,17 @@ mod tests {
                     let truth0 = canon_truth(&mdl, &locals, 0.0);
                     let sole = verts
                         .iter()
-                        .map(|(b, _, raw)| transform_point(&truth0[*b], *raw)[2])
+                        .map(|v| match v {
+                            RefVert::Rigid(b, _, raw) => transform_point(&truth0[*b], *raw)[2],
+                            RefVert::Weighted(p, joints, ws) => joints
+                                .iter()
+                                .zip(ws)
+                                .map(|(&j, w)| {
+                                    let j = j as usize;
+                                    w * transform_point(&truth0[j], transform_point(&ibt[j], *p))[2]
+                                })
+                                .sum(),
+                        })
                         .fold(f32::INFINITY, f32::min);
                     // truth: F∘W_anim per bone (bone worlds of the canonical
                     // frame) and the same palette with the file inverse-bind.
@@ -2971,28 +3151,74 @@ mod tests {
                     // vertices must lie on the origin (floor, ±1u) — pin of the
                     // newly measured origin compensation.
                     let mut sole_pipeline = f32::INFINITY;
+                    // Weighted vertices: the pipeline palette is pose ∘ file
+                    // poseToBone (what the GPU skin_matrix blends); the
+                    // reference is the same blend on the canonicalized Xash
+                    // pose. Compared vertex-by-vertex, not per bone.
+                    if any_weighted {
+                        for r in verts.iter() {
+                            let RefVert::Weighted(v, joints, ws) = r else {
+                                continue;
+                            };
+                            let mut via_pipeline = [0.0f32; 3];
+                            let mut via_xash = [0.0f32; 3];
+                            for (&j, &w) in joints.iter().zip(ws).filter(|&(_, &w)| w > 0.0) {
+                                let j = j as usize;
+                                let m = concat_transforms(&pose[j], &ibt[j]);
+                                let t = concat_transforms(&truth[j], &ibt[j]);
+                                let (pp, xx) = (transform_point(&m, *v), transform_point(&t, *v));
+                                for a in 0..3 {
+                                    via_pipeline[a] += w * pp[a];
+                                    via_xash[a] += w * xx[a];
+                                }
+                            }
+                            sole_pipeline = sole_pipeline.min(via_pipeline[2]);
+                            for a in 0..3 {
+                                let dv = (via_pipeline[a] - via_xash[a]).abs();
+                                if dv > worst_vertex.0 {
+                                    worst_vertex =
+                                        (dv, format!("'{seq_label}' f{frame} weighted vertex"));
+                                }
+                            }
+                        }
+                    }
                     for (i, bone) in mdl.bones.iter().enumerate() {
                         let rest_inv = invert_rigid(&rest_hl[i]);
-                        let cur = concat_transforms(&pose[i], &invert_rigid(&bone.world));
                         // The pipeline palette acts on the BAKED vertices (the
                         // bake = C to the right of its input): the reference
                         // palette is the same as the skinner's, with C^-1 on
-                        // the input.
+                        // the input. Weighted: the palette IS pose ∘ poseToBone
+                        // (no bake inverse, no C — the bake F and the pose F
+                        // cancel), so the check reduces to pose == truth.
                         const C_INV: Matrix3x4 = [
                             [0.0, 1.0, 0.0, 0.0],
                             [-1.0, 0.0, 0.0, 0.0],
                             [0.0, 0.0, 1.0, 0.0],
                         ];
-                        let truth_palette =
-                            concat_transforms(&concat_transforms(&truth[i], &rest_inv), &C_INV);
+                        let cur = if any_weighted {
+                            concat_transforms(&pose[i], &ibt[i])
+                        } else {
+                            concat_transforms(&pose[i], &invert_rigid(&bone.world))
+                        };
+                        let truth_palette = if any_weighted {
+                            concat_transforms(&truth[i], &ibt[i])
+                        } else {
+                            concat_transforms(&concat_transforms(&truth[i], &rest_inv), &C_INV)
+                        };
                         let d = matrix_diff(&cur, &truth_palette);
                         if d > worst_palette.0 {
                             worst_palette = (d, format!("'{seq_label}' f{frame} bone {i}"));
                         }
-                        for &(_b, bind, raw) in verts.iter().filter(|(b, ..)| *b == i) {
-                            let via_pipeline = transform_point(&cur, bind);
+                        for r in verts.iter() {
+                            let RefVert::Rigid(b, bind, raw) = r else {
+                                continue;
+                            };
+                            if *b != i {
+                                continue;
+                            }
+                            let via_pipeline = transform_point(&cur, *bind);
                             sole_pipeline = sole_pipeline.min(via_pipeline[2]);
-                            let via_xash = transform_point(&truth[i], raw);
+                            let via_xash = transform_point(&truth[i], *raw);
                             for a in 0..3 {
                                 let dv = (via_pipeline[a] - via_xash[a]).abs();
                                 if dv > worst_vertex.0 {
@@ -3176,6 +3402,25 @@ mod tests {
         assert!(
             (fwd_y[0].abs() - yaw.sin()).abs() < 1e-3,
             "yaw turns forward {fwd_y:?}"
+        );
+    }
+
+    #[test]
+    fn skinning_attributes_are_uint4_then_float4() {
+        let packed = skinning_bytes(&Influence {
+            joints: [7, 19, 30, 4],
+            weights: [0.5, 0.25, 0.125, 0.125],
+        });
+        let words: [u32; 8] = std::array::from_fn(|k| {
+            u32::from_le_bytes(packed[4 * k..4 * k + 4].try_into().unwrap())
+        });
+        assert_eq!(&words[..4], &[7, 19, 30, 4]);
+        assert_eq!(
+            words[4..]
+                .iter()
+                .map(|&w| f32::from_bits(w))
+                .collect::<Vec<_>>(),
+            [0.5, 0.25, 0.125, 0.125]
         );
     }
 }

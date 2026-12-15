@@ -7,6 +7,8 @@ use deerpunk_engine_sdk::EngineApi;
 use gold_bsp_common::WorldVisual;
 use gold_common::json_escape;
 
+use crate::sidecars::SidecarIndex;
+
 /// Brush shader variant, picked per BSP submodel from its GoldSrc rendermode.
 ///
 /// The variant is a separate shader file and the engine's shader/pipeline
@@ -79,7 +81,26 @@ pub struct BrushMaterialCache {
 /// the shader's white default texture stands in, and the BSP slice's
 /// `[0, 63, 63, 63]` style rows + reserved white tile render every face
 /// fullbright through the regular path.
-pub fn brush_props_json(map: &str, texture: &str, visual: &WorldVisual, opacity: f32) -> String {
+///
+/// PrimeXT sidecars (see [`crate::sidecars`]) ride the shader's data-map
+/// props when present: `_DataMap0`..`_DataMap2` (linear normal / height /
+/// PBR) and `_EmissionMap` (sRGB luma); `_SurfaceMaps` is the bitmask of
+/// the slots that exist (`mat.custom0.x`, bits 1/2/4/8) and `_Relief`
+/// (`mat.custom0.y`) is the fixed relief depth. A texture without sidecars
+/// emits only the mask (0) and the relief default; the shader's declared
+/// white defaults cover the textures.
+///
+/// When the map carries a validated XASH deluxemap (extra lump 0 or `.dlit`),
+/// `_Deluxe` (`mat.custom0.z`) is set to 1: the lightmap atlas then packs the
+/// direction data in its right half and the shader samples color at
+/// `uv * 0.5`, direction at `uv * 0.5 + 0.5` (mesh UVs unchanged).
+pub fn brush_props_json(
+    map: &str,
+    texture: &str,
+    visual: &WorldVisual,
+    opacity: f32,
+    sidecars: Option<&crate::sidecars::SidecarSet>,
+) -> String {
     let map = json_escape(map);
     let texture = json_escape(texture);
     // `_BaseColor.a` rides into the shader's `mat.color.a` (brush.wgsl
@@ -96,9 +117,31 @@ pub fn brush_props_json(map: &str, texture: &str, visual: &WorldVisual, opacity:
     }
     out.push_str(&format!(
         "[\"_ORMMap\",\"bsp://maps/{map}.bsp#lightstyles\"],\
-         [\"_Metallic\",{}]]",
+         [\"_Metallic\",{}],",
         visual.tile_slot_stride_v
     ));
+    if let Some(sidecars) = sidecars {
+        for (name, uri) in [
+            ("_DataMap0", sidecars.data_maps[0].as_deref()),
+            ("_DataMap1", sidecars.data_maps[1].as_deref()),
+            ("_DataMap2", sidecars.data_maps[2].as_deref()),
+            ("_EmissionMap", sidecars.emission.as_deref()),
+        ] {
+            if let Some(uri) = uri {
+                out.push_str(&format!("[\"{name}\",\"{}\"],", json_escape(uri)));
+            }
+        }
+        out.push_str(&format!("[\"_SurfaceMaps\",{}],[\"_Relief\",0.025]", sidecars.mask));
+    } else {
+        out.push_str("[\"_SurfaceMaps\",0],[\"_Relief\",0.025]");
+    }
+    // `_Deluxe` → mat.custom0.z (after `_SurfaceMaps`/`_Relief`): the
+    // lightmap atlas packs the XASH deluxemap in its right half; the shader
+    // then samples color at `uv * 0.5` and direction at `uv * 0.5 + 0.5`.
+    if visual.deluxe {
+        out.push_str(",[\"_Deluxe\",1.0]");
+    }
+    out.push(']');
     out
 }
 
@@ -113,6 +156,7 @@ pub fn ensure_brush_material(
     map_name: &str,
     texture: &str,
     visual: &WorldVisual,
+    sidecars: &SidecarIndex,
     kind: BrushShaderKind,
     opacity: f32,
     movable: bool,
@@ -128,7 +172,7 @@ pub fn ensure_brush_material(
     if let Some(h) = cache.mats.get(&key) {
         return Some(*h);
     }
-    let props = brush_props_json(map_name, texture, visual, opacity);
+    let props = brush_props_json(map_name, texture, visual, opacity, sidecars.get(texture));
     let handle = api
         .materials
         .create(
@@ -158,4 +202,41 @@ pub fn ensure_brush_material(
         );
     }
     Some(MaterialHandle(handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gold_bsp_common::WorldVisual;
+
+    fn vis(deluxe: bool) -> WorldVisual {
+        WorldVisual {
+            groups: Vec::new(),
+            world_mesh: deerpunk_engine_sdk::engine::resource::mesh::Mesh::empty(),
+            pvs: None,
+            lightmap: None,
+            lightstyles: deerpunk_engine_sdk::engine::texture_image::RgbaImage {
+                width: 64,
+                height: 1,
+                pixels: vec![0; 64 * 4],
+                max_mips: None,
+            },
+            style_curves: vec![vec![0u8]; 64],
+            tile_slot_stride_v: 0.25,
+            deluxe,
+        }
+    }
+
+    #[test]
+    fn deluxe_prop_follows_map_state() {
+        let plain = brush_props_json("m", "t", &vis(false), 1.0, None);
+        assert!(!plain.contains("_Deluxe"), "absent deluxe: no prop");
+        assert!(plain.ends_with("[\"_SurfaceMaps\",0],[\"_Relief\",0.025]]"));
+
+        let packed = brush_props_json("m", "t", &vis(true), 1.0, None);
+        let relief = packed.find("_Relief").unwrap();
+        let del = packed.find("_Deluxe").unwrap();
+        assert!(packed.ends_with(",[\"_Deluxe\",1.0]]"), "{packed}");
+        assert!(relief < del, "_Deluxe rides after _Relief");
+    }
 }

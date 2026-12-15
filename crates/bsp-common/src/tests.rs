@@ -212,6 +212,17 @@ fn world_visual_oldlifehome() {
     assert_eq!(lm.height % 4, 0, "4 style bands stacked vertically");
     assert_eq!(lm.pixels.len(), (lm.width * lm.height * 4) as usize);
 
+    // XASH deluxemap: oldlifehome ships a .dlit sidecar → packed into the
+    // atlas's right half; the width doubles but stays even.
+    assert!(wv.deluxe, ".dlit sidecar packed as the deluxe half");
+    assert!(lm.width % 2 == 0, "deluxe halves have equal width");
+    // Direction bytes are unmodified (neutral 128 stays 128): the right
+    // half's fullbright/neutral regions keep the encoded byte value.
+    assert!(
+        lm.pixels.iter().any(|&b| b == 128),
+        "deluxe bytes pass through unquantized"
+    );
+
     // Lightstyles: 64×1 "current values" texture (CPU-driven); at tick 0
     // style 0 (flat "m") reads fullbright, the fallback row 63 is
     // constant fullbright ("z") for unlit faces.
