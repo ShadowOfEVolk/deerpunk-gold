@@ -84,7 +84,8 @@ impl StudioVisual {
     /// first-person (cached; boxed rows keep stable addresses — pointer-form
     /// masks point at them). Variant/skin resolution mirrors
     /// `gold_mdl_common`: per bodypart the variant is
-    /// `(body / base).min(nummodels - 1)`, the skin family is
+    /// `(body / base) % nummodels` (mixed-radix, wraps like GoldSrc), the
+    /// skin family is
     /// `skin.min(families - 1)`. A group is first-person-hidden (bit set
     /// only in the full row) when its group key says so — the `hands`/`head`
     /// bodyparts of the player model.
@@ -99,7 +100,10 @@ impl StudioVisual {
             let Some(&(base, nummodels)) = self.bodyparts.get(bi) else {
                 continue;
             };
-            let selected = (body / base.max(1)).min(nummodels.saturating_sub(1));
+            if nummodels == 0 {
+                continue;
+            }
+            let selected = (body / base.max(1)) % nummodels;
             let family_sel = (skin as usize).min(self.families.saturating_sub(1)) as u32;
             if selected == variant && family_sel == family {
                 row[g / 64] |= 1u64 << (g % 64);
@@ -611,5 +615,66 @@ fn load_part_level_materials(
             }
             Some(mats)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The alternate head must not change the torso, legs or hands.
+    #[test]
+    fn mask_row_uses_mixed_radix_body() {
+        let dummy = MeshGroup {
+            first_index: 0,
+            index_count: 3,
+            vertex_offset: 0,
+            material: MaterialHandle::NONE,
+            bounds_min: [0.0; 3],
+            bounds_max: [1.0; 3],
+        };
+        let mut vis = StudioVisual::poisoned();
+        vis.tables = vec![vec![dummy; 8]];
+        // group_keys: one group per (bodypart, variant); family 0; no FP hide.
+        vis.group_keys = (0..4usize)
+            .flat_map(|bi| [(bi, 0u32, 0u32, false), (bi, 1, 0, false)])
+            .collect();
+        vis.bodyparts = vec![(1, 2), (2, 2), (4, 2), (8, 2)];
+        vis.families = 1;
+
+        vis.ensure_mask_row(8, 0);
+        let row = &vis.masks[&(8, 0)];
+        let bits: Vec<usize> = (0..8)
+            .filter(|g| row[g / 64] & (1u64 << (g % 64)) != 0)
+            .collect();
+        assert_eq!(bits, vec![0, 2, 4, 7]);
+
+        // Mixed selection: body=3 → variant 1 of bases 1,2; variant 0 of 4,8.
+        vis.ensure_mask_row(3, 0);
+        let bits: Vec<usize> = (0..8)
+            .filter(|g| vis.masks[&(3, 0)][g / 64] & (1u64 << (g % 64)) != 0)
+            .collect();
+        assert_eq!(bits, vec![1, 3, 4, 6], "body=3 mixed-radix selection");
+    }
+
+    /// A bodypart with `nummodels == 0` must be skipped, not divide or
+    /// select a nonexistent variant.
+    #[test]
+    fn mask_row_skips_empty_bodypart() {
+        let mut vis = StudioVisual::poisoned();
+        vis.tables = vec![vec![MeshGroup {
+            first_index: 0,
+            index_count: 3,
+            vertex_offset: 0,
+            material: MaterialHandle::NONE,
+            bounds_min: [0.0; 3],
+            bounds_max: [1.0; 3],
+        }]];
+        vis.group_keys = vec![(0usize, 0u32, 0u32, false)];
+        vis.bodyparts = vec![(1, 0)];
+        vis.families = 1;
+
+        vis.ensure_mask_row(3, 0);
+        assert_eq!(vis.masks[&(3, 0)][0], 0);
     }
 }

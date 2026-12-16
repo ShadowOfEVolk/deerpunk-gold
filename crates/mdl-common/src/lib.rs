@@ -1176,8 +1176,8 @@ impl StudioResolved {
 impl StudioModelData {
     /// Resolves the GoldSrc `body` / `skin` selection into renderable parts.
     ///
-    /// * Per bodypart the variant is `body / base`, saturated to
-    ///   `nummodels - 1` (GoldSrc body-integer encoding: `body = Σ base·variant`).
+    /// * Per bodypart the variant is `(body / base) % nummodels` (GoldSrc
+    ///   body-integer encoding: `body = Σ base·variant`, mixed radix wraps).
     /// * The skin family is `skin` saturated to the last family; each mesh's
     ///   `skinref` is remapped through that family's row (`pskinref`).
     /// * Meshes that resolve to the same texture are merged into one
@@ -1191,7 +1191,7 @@ impl StudioModelData {
             if bp.nummodels == 0 {
                 continue;
             }
-            let variant = (body / bp.base.max(1)).min(bp.nummodels - 1) as usize;
+            let variant = ((body / bp.base.max(1)) % bp.nummodels) as usize;
             for part in &self.parts {
                 if part.bodypart_index != bi || part.model_index != variant {
                     continue;
@@ -1566,7 +1566,7 @@ mod tests {
         assert_eq!(resolved.parts[0].mesh.vertex_count(), 3, "single mesh");
         assert_eq!(resolved.parts[1].texture_index, 1);
 
-        // body=7 saturates both variants to 1 instead of wrapping.
+        // body=7 wraps both variants (mixed radix: 7%2=1, 7/2%2=1).
         let resolved = data.resolve(7, 0);
         assert_eq!(resolved.parts[0].mesh.vertex_count(), 3);
 
@@ -1574,6 +1574,68 @@ mod tests {
         let resolved = data.resolve(0, 1);
         assert_eq!(resolved.parts[0].texture_index, 2);
         assert_eq!(resolved.parts[1].texture_index, 1);
+    }
+    /// GoldSrc mixed-radix body encoding with the player-model layout:
+    /// `body=8` selects the alternate head without changing the other parts.
+    #[test]
+    fn resolve_body_mixed_radix_wraps() {
+        let tex = |r: u8| StudioTexture {
+            name: String::new(),
+            flags: 0,
+            width: 2,
+            height: 2,
+            rgba: vec![r; 16],
+        };
+        let tri = |marker: u8| {
+            let mut m = Mesh::empty();
+            m.vertex_size = 32;
+            m.vertex_bytes.extend_from_slice(&[marker; 32]);
+            m.indices = vec![0, 1, 2];
+            m.bounds_min = [0.0; 3];
+            m.bounds_max = [1.0; 3];
+            m
+        };
+        let mut parts = Vec::new();
+        for (bi, &base) in [1usize, 2, 4, 8].iter().enumerate() {
+            for variant in 0..2 {
+                let skinref = bi * 2 + variant; // unique per (bi, variant)
+                parts.push(StudioPartRaw {
+                    bodypart_index: bi,
+                    model_index: variant,
+                    skinref,
+                    half_uv: false,
+                    mesh: tri(base as u8),
+                });
+            }
+        }
+        let data = StudioModelData {
+            textures: (0..8).map(tex).collect(),
+            parts,
+            bodyparts: [1, 2, 4, 8]
+                .iter()
+                .map(|&base| StudioBodypart {
+                    name: String::new(),
+                    base,
+                    nummodels: 2,
+                })
+                .collect(),
+            skins: vec![(0..8).collect()],
+            bones: Vec::new(),
+            weighted: false,
+            sequences: Vec::new(),
+        };
+
+        let resolved = data.resolve(8, 0);
+        let mut texs: Vec<_> = resolved.parts.iter().map(|p| p.texture_index).collect();
+        texs.sort_unstable();
+        assert_eq!(texs, vec![0, 2, 4, 7]);
+
+        // body=3: bases 1 and 2 → variant 1 (skinrefs 1,3), bases 4 and 8
+        // → variant 0 (skinrefs 4,6).
+        let resolved = data.resolve(3, 0);
+        let mut texs: Vec<_> = resolved.parts.iter().map(|p| p.texture_index).collect();
+        texs.sort_unstable();
+        assert_eq!(texs, vec![1, 3, 4, 6], "body=3 mixed-radix selection");
     }
 
     /// Skeleton + sequences of the fan model (verified against the file's
