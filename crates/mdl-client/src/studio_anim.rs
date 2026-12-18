@@ -1639,12 +1639,6 @@ pub fn ensure_entity(
             last_sequence: None,
         },
     );
-    log::info!(
-        "[gold-mdl] studio anim '{path}' body={body} skin={skin} fp_hide={fp_hide} \
-         player_frame={player_frame}: skinned multimesh on entity {e:#x}, {joints} joints, \
-         {} clip(s), aux 0x{aux:08x}",
-        clip_handles.len()
-    );
     true
 }
 
@@ -1740,11 +1734,6 @@ pub fn sync_sequences(
             player.playing = 1;
             w.set(e, anim_player_id, player);
         }
-        log::info!(
-            "[gold-mdl] studio anim '{}': sequence {sequence} → clip {idx} ({}), playing",
-            entry.key.0,
-            if looping { "loop" } else { "once" }
-        );
     }
 }
 
@@ -2046,10 +2035,6 @@ fn build_model(
     // --- player_frame: the legacy player-model frame -----------------------
     if player_frame {
         normalize_player_rig(&mut mdl, &bytes);
-        log::info!(
-            "[gold-mdl] studio anim '{path}': player_frame root z-lift {:+.3}",
-            mdl.root_z_lift
-        );
     }
 
     // --- skeleton: parents (i16, MDL order = depth-first) + rest-pose SoA ---
@@ -2133,12 +2118,6 @@ fn build_model(
             }
         }
     }
-    log::info!(
-        "[gold-mdl] studio anim '{path}': skeleton {skeleton:#x}, bind {bind:#x}, \
-         {} clip(s) of {} sequence(s), {joints} joints",
-        clips.iter().filter(|(c, _)| *c != 0).count(),
-        mdl.sequences.len(),
-    );
     Ok(ModelAnim {
         skeleton,
         bind,
@@ -2255,7 +2234,6 @@ fn build_model_visual(
     let mut group_keys: Vec<(usize, u32, u32, bool)> = Vec::new();
     let mut bodyparts_meta: Vec<(u32, u32)> = Vec::new();
     let mut groups: Vec<MeshGroup> = Vec::new();
-    let mut fp_hidden_groups: usize = 0;
     // Conservative box of the whole model (see the doc) — shared by all groups.
     let mut mmin = [f32::INFINITY; 3];
     let mut mmax = [f32::NEG_INFINITY; 3];
@@ -2395,9 +2373,6 @@ fn build_model_visual(
                             bounds_max: [0.0; 3],
                         });
                         group_keys.push((bi, mi as u32, family as u32, fp_hide));
-                        if fp_hide {
-                            fp_hidden_groups += 1;
-                        }
                     }
                 }
             }
@@ -2438,15 +2413,6 @@ fn build_model_visual(
     if mesh == MeshHandle::INVALID {
         return Err("mesh upload failed".into());
     }
-    log::info!(
-        "[gold-mdl] studio anim '{path}': one skinned mesh ({} verts), {} group(s) \
-         ({} first-person-hidden) × {} skin families uploaded (conservative bounds ±{:.1})",
-        m.vertex_bytes.len() / SKINNED_STRIDE,
-        groups.len(),
-        fp_hidden_groups,
-        mdl.skins.len(),
-        2.0 * diag
-    );
     Ok(StudioVisual {
         mesh,
         tables: vec![groups],
