@@ -142,14 +142,7 @@ fn wad_files_for(bsp_path: &Path, data: &[u8]) -> Vec<wad::WadFile> {
     let mut wads = Vec::new();
     for p in &paths {
         match wad::WadFile::load(p) {
-            Ok(w) => {
-                log::info!(
-                    "[gold-bsp] wad '{}' loaded ({} textures)",
-                    p.display(),
-                    w.len()
-                );
-                wads.push(w);
-            }
+            Ok(w) => wads.push(w),
             Err(e) => log::warn!("[gold-bsp] wad '{}': {e}", p.display()),
         }
     }
@@ -261,12 +254,18 @@ pub(crate) fn walk_bsp_faces(
         let m = models.get(mi).unwrap();
         match face_range_of(m, faces.len()) {
             Some(r) => ranges.push((mi as u32, r)),
-            None => log::warn!(
-                "[gold-bsp] model {mi} face range invalid (firstface={}, numfaces={}); \
-                 model skipped",
-                model_firstface(m),
-                model_numfaces(m)
-            ),
+            None => {
+                let first = model_firstface(m);
+                let num = model_numfaces(m);
+                // A well-formed empty submodel (e.g. an empty func_) is not
+                // an error; only a genuinely broken range stays loud.
+                if !(num == 0 && (0..=faces.len()).contains(&(first.max(0) as usize))) {
+                    log::warn!(
+                        "[gold-bsp] model {mi} face range invalid (firstface={first}, \
+                         numfaces={num}); model skipped"
+                    );
+                }
+            }
         }
     }
 
@@ -407,7 +406,7 @@ pub(crate) fn walk_bsp_faces(
             faces_skipped
         ));
     }
-    log::info!(
+    log::debug!(
         "[gold-bsp] face walk: {} kept, {} skipped (tool textures / malformed)",
         walk.len(),
         faces_skipped
@@ -924,7 +923,7 @@ pub(crate) fn measure_lightmaps<'a>(
             unreconciled
         );
     }
-    log::info!(
+    log::debug!(
         "[gold-bsp] lightmaps: {} tiles ({} with >1 style), lighting {} bytes/texel, \
          style histogram {:?}",
         slots.iter().flatten().count(),

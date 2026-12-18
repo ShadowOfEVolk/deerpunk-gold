@@ -473,13 +473,6 @@ pub fn load_studio_model(
         log::error!("[gold-mdl] studio mesh upload failed for '{model}'");
         return StudioVisual::poisoned();
     }
-    log::info!(
-        "[gold-mdl] studio model '{model}': one mesh ({} verts), {} group(s) × {} skin \
-         families uploaded",
-        mesh_data.vertex_bytes.len() / stride.max(1) as usize,
-        tables[0].len(),
-        data.skins.len()
-    );
     // The static visual is cached per MODEL path in the caller and outlives
     // every entity that references it: a prop streaming out drops its
     // component refs and would otherwise free the slot while the cache still

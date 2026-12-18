@@ -158,21 +158,14 @@ fn brush_convexes(
     } else {
         format!("model {model_index} convexes")
     };
-    macro_rules! report {
-        ($($arg:tt)*) => {
-            if model_index == 0 {
-                log::info!($($arg)*);
-            } else {
-                log::debug!($($arg)*);
-            }
-        };
-    }
-    report!(
+    // Per-model walk detail is debug; INFO carries only the map total
+    // (`map_brush_convexes_by_model`).
+    log::debug!(
         "[gold-bsp] {label}: hull 0 root {root}: {} volumes, max_depth={max_depth}, bailed={bailed}",
         volumes.len()
     );
     if volumes.is_empty() {
-        report!("[gold-bsp] {label}: no solid hull-0 volumes");
+        log::debug!("[gold-bsp] {label}: no solid hull-0 volumes");
         return Ok(Vec::new());
     }
 
@@ -198,7 +191,7 @@ fn brush_convexes(
             None => skipped += 1,
         }
     }
-    report!(
+    log::debug!(
         "[gold-bsp] {label}: {} volumes -> {} shapes ({} boxes, {} hulls, {} clamped, {} skipped)",
         volumes.len(),
         shapes.len(),

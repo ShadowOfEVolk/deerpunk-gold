@@ -37,14 +37,12 @@ pub fn map_trimesh(bsp_path: &Path) -> Result<(Vec<[f32; 3]>, Vec<u32>), String>
 
     let mut verts: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
-    let mut models_kept = 0usize;
     for mi in 0..models.len() {
         match model_mesh_from_bytes(&data, mi as u32) {
             Ok(mesh) => {
                 let base = verts.len() as u32;
                 verts.extend_from_slice(&mesh.positions);
                 indices.extend(mesh.indices.iter().map(|&ix| ix + base));
-                models_kept += 1;
             }
             // A submodel without valid geometry (empty func_, bad face range)
             // is not fatal for the collider — skip it.
@@ -54,12 +52,6 @@ pub fn map_trimesh(bsp_path: &Path) -> Result<(Vec<[f32; 3]>, Vec<u32>), String>
     if indices.is_empty() {
         return Err("no geometry in any model".into());
     }
-    log::info!(
-        "[gold-bsp] map trimesh: {models_kept}/{} models, {} verts, {} tris",
-        models.len(),
-        verts.len(),
-        indices.len() / 3
-    );
     Ok((verts, indices))
 }
 
@@ -111,7 +103,6 @@ fn model_mesh_from_bytes(data: &[u8], model_index: u32) -> Result<Mesh, String> 
     };
 
     let mut mesh = Mesh::empty();
-    let mut faces_kept = 0u32;
     let mut faces_skipped = 0u32;
 
     for face_i in face_range.clone() {
@@ -213,7 +204,6 @@ fn model_mesh_from_bytes(data: &[u8], model_index: u32) -> Result<Mesh, String> 
             mesh.indices
                 .extend_from_slice(&[base, base + i, base + i + 1]);
         }
-        faces_kept += 1;
     }
 
     if mesh.positions.is_empty() {
@@ -242,25 +232,7 @@ fn model_mesh_from_bytes(data: &[u8], model_index: u32) -> Result<Mesh, String> 
     }
     mesh.ensure_local_bounds();
 
-    log::info!(
-        "[gold-bsp] {} model {model_index}: faces kept {} skipped {}, verts {}, tris {}",
-        bsp_name(model_index),
-        faces_kept,
-        faces_skipped,
-        mesh.positions.len(),
-        mesh.indices.len() / 3
-    );
-
     Ok(mesh)
-}
-
-/// `model_index` for the log line: 0 = "world", else the index.
-fn bsp_name(model_index: u32) -> &'static str {
-    if model_index == 0 {
-        "world"
-    } else {
-        "model"
-    }
 }
 
 pub(crate) fn face_range_of(model: &[u8], faces_len: usize) -> Option<std::ops::Range<usize>> {
