@@ -77,8 +77,13 @@ pub fn brush_styles(entities: &[EntityKv]) -> HashMap<u32, BrushStyle> {
 /// Stateless: one file read, no per-model parsing.
 pub fn map_model_bounds(bsp_path: &Path) -> Result<Vec<([f32; 3], [f32; 3])>, String> {
     let data = std::fs::read(bsp_path).map_err(|e| format!("{}: {e}", bsp_path.display()))?;
-    let lumps = bsp_header(&data)?;
-    let models = lump_table(&data, lumps[LUMP_MODELS], MODEL_SIZE)?;
+    model_bounds_from_bytes(&data)
+}
+
+/// [`map_model_bounds`] for a BSP image shared with another lump reader.
+pub fn model_bounds_from_bytes(data: &[u8]) -> Result<Vec<([f32; 3], [f32; 3])>, String> {
+    let lumps = bsp_header(data)?;
+    let models = lump_table(data, lumps[LUMP_MODELS], MODEL_SIZE)?;
     Ok((0..models.len())
         .map(|i| {
             let m = models.get(i).expect("index < Table::len");

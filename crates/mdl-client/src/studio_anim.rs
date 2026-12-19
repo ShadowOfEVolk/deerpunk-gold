@@ -1223,7 +1223,8 @@ struct ModelAnim {
     head_neck: Option<(u32, u32)>,
     /// Torso twist chain + look pair ([`YawBones`]). `None` — not a biped.
     yaw: Option<YawBones>,
-    socket: Option<Socket>,
+    // Preserve request indices even when a model lacks some joints.
+    sockets: Box<[Option<Socket>]>,
     /// "Upper body" mask (subtree of "Bip01 Spine": spine chain, arms, neck,
     /// head) for the aim overlay of layers. `None` — no spine (not a biped).
     upper_mask: Option<[u64; 4]>,
@@ -1256,7 +1257,7 @@ struct AnimEntry {
 
 /// Skinned-path cache; owned by the caller.
 pub struct AnimState {
-    socket_joint: Option<&'static str>,
+    socket_joints: &'static [&'static str],
     models: HashMap<ModelKey, ModelAnim>,
     entries: HashMap<EntityId, AnimEntry>,
     /// Models already warned about an out-of-range sequence.
@@ -1266,7 +1267,7 @@ pub struct AnimState {
 impl Default for AnimState {
     fn default() -> Self {
         Self {
-            socket_joint: None,
+            socket_joints: &[],
             models: HashMap::new(),
             entries: HashMap::new(),
             warned_sequence: HashSet::new(),
@@ -1308,19 +1309,29 @@ fn destroy_entry(api: &EngineApi, models: &mut HashMap<ModelKey, ModelAnim>, ent
 }
 
 impl AnimState {
-    /// Retain the ancestry and clip keys of one named joint for CPU attachment sampling.
-    pub fn with_socket(joint: &'static str) -> Self {
+    /// Retain joint chains for CPU attachment sampling in the requested order.
+    pub fn with_sockets(joints: &'static [&'static str]) -> Self {
         Self {
-            socket_joint: Some(joint),
+            socket_joints: joints,
             ..Self::default()
         }
     }
 
-    /// Model-local pose at the current palette clocks. Call before changing
-    /// the player's clip/layers/overrides for the next animation tick.
+    /// Model-local pose of the primary attachment.
     pub fn socket_pose(&self, api: &EngineApi, entity: EntityId) -> Option<(Vec3, Quat)> {
+        self.socket_pose_at(api, entity, 0)
+    }
+
+    /// Sample a joint by its index in `with_sockets` before changing the
+    /// player's clip/layers/overrides for the next animation tick.
+    pub fn socket_pose_at(
+        &self,
+        api: &EngineApi,
+        entity: EntityId,
+        index: usize,
+    ) -> Option<(Vec3, Quat)> {
         let entry = self.entries.get(&entity)?;
-        let socket = self.models.get(&entry.key)?.socket.as_ref()?;
+        let socket = self.models.get(&entry.key)?.sockets.get(index)?.as_ref()?;
         let world = &api.client_world;
         let player = world.get(entity, AnimationPlayer::index())?;
         let overrides = world.get(
@@ -1748,7 +1759,7 @@ fn ensure_model<'a>(
 ) -> Option<&'a mut ModelAnim> {
     let key: ModelKey = (path.to_owned(), player_frame);
     if !anim.models.contains_key(&key) {
-        match build_model(api, path, player_frame, anim.socket_joint) {
+        match build_model(api, path, player_frame, anim.socket_joints) {
             Ok(model) => {
                 anim.models.insert(key.clone(), model);
             }
@@ -1775,7 +1786,7 @@ fn ensure_model<'a>(
                         data: Vec::new(),
                         head_neck: None,
                         yaw: None,
-                        socket: None,
+                        sockets: Box::default(),
                         upper_mask: None,
                         visual: None,
                         refs: 0,
@@ -2022,7 +2033,7 @@ fn build_model(
     api: &EngineApi,
     path: &str,
     player_frame: bool,
-    socket_joint: Option<&str>,
+    socket_joints: &[&str],
 ) -> Result<ModelAnim, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read: {e}"))?;
     let label = std::path::Path::new(path)
@@ -2091,14 +2102,17 @@ fn build_model(
     // --- clips for ALL sequences: clip index = sequence index 1:1,
     // AnimationPlayer holds 255 (u8 index), models with a larger table are
     // cut by parse ---------------------------------------------------------
-    let mut socket = socket_joint.and_then(|name| Socket::new(&mdl.bones, name));
+    let mut sockets: Box<[_]> = socket_joints
+        .iter()
+        .map(|name| Socket::new(&mdl.bones, name))
+        .collect();
     let mut clips = Vec::with_capacity(mdl.sequences.len());
     for (i, seq) in mdl.sequences.iter().enumerate() {
         let built = build_clip_keys(&mdl, &bytes, i).and_then(|(duration, track_count, keys)| {
             let handle = api.anim.animation_build(duration, track_count, &keys);
             (handle != 0).then_some((handle, duration, keys))
         });
-        if let Some(socket) = &mut socket {
+        for socket in sockets.iter_mut().flatten() {
             socket.push_clip(
                 seq.fps,
                 built
@@ -2127,7 +2141,7 @@ fn build_model(
         data: bytes,
         head_neck,
         yaw,
-        socket,
+        sockets,
         upper_mask,
         visual: None,
         refs: 0,

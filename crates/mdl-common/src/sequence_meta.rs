@@ -31,8 +31,61 @@ const SEQ_ACTIVITY: usize = 40;
 const SEQ_ACT_WEIGHT: usize = 44;
 const SEQ_NUM_EVENTS: usize = 48;
 const SEQ_EVENT_INDEX: usize = 52;
+const SEQ_BB_MIN: usize = 96;
+const SEQ_BB_MAX: usize = 108;
 const EVENT_SIZE: usize = 76;
 const EVENT_OPTIONS: usize = 12;
+
+/// Conservative bounds for animated and static instances, from the compiler's
+/// model-space `bbmin`/`bbmax` over all sequences.
+/// Seek straight to the descriptor table: no animation, geometry or texture decode.
+/// Missing, truncated or invalid bounds cannot be used for culling.
+pub fn read_sequence_bounds(
+    mut reader: impl std::io::Read + std::io::Seek,
+) -> Option<([f32; 3], [f32; 3])> {
+    let mut header = [0; crate::HEADER_SIZE];
+    reader.read_exact(&mut header).ok()?;
+    let rd = crate::Rd {
+        data: &header,
+        label: "MDL bounds",
+    };
+    if &header[..4] != b"IDST" || rd.u32(4).ok()? != 10 {
+        return None;
+    }
+    let count = rd.u32(crate::HDR_NUM_SEQ).ok()?;
+    let start = rd.u32(crate::HDR_SEQ_INDEX).ok()?;
+    if count == 0 || (start as usize) < crate::HEADER_SIZE {
+        return None;
+    }
+    reader.seek(std::io::SeekFrom::Start(u64::from(start))).ok()?;
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut desc = [0; crate::SEQDESC_SIZE];
+    for _ in 0..count {
+        reader.read_exact(&mut desc).ok()?;
+        let lo = crate::f32x3(&desc[SEQ_BB_MIN..SEQ_BB_MIN + 12]);
+        let hi = crate::f32x3(&desc[SEQ_BB_MAX..SEQ_BB_MAX + 12]);
+        for i in 0..3 {
+            if !lo[i].is_finite() || !hi[i].is_finite() || lo[i] > hi[i] {
+                return None;
+            }
+            min[i] = min[i].min(lo[i]);
+            max[i] = max[i].max(hi[i]);
+        }
+    }
+    if min == max {
+        return None;
+    }
+    // Animated clips carry their own basis; static mesh loading applies a
+    // quarter turn. A shared model can be instantiated either way.
+    let a = crate::static_model_basis(min);
+    let b = crate::static_model_basis(max);
+    for i in 0..3 {
+        min[i] = min[i].min(a[i]).min(b[i]);
+        max[i] = max[i].max(a[i]).max(b[i]);
+    }
+    Some((min, max))
+}
 
 /// Read the first event whose NUL-terminated options exactly equal `tag`.
 /// Returns (event seconds, clip duration seconds) for a non-looping sequence.
@@ -209,6 +262,20 @@ mod tests {
         let second_options = first_options + EVENT_SIZE;
         bytes[second_options..second_options + 8].copy_from_slice(b"hit\0junk");
         bytes
+    }
+
+    #[test]
+    fn sequence_bounds_cover_every_clip_and_reject_truncation() {
+        let mut bytes = event_model();
+        bytes[..4].copy_from_slice(b"IDST");
+        put_word(&mut bytes, 4, 10);
+        put_word(&mut bytes, crate::HEADER_SIZE + SEQ_BB_MIN, (-5.0f32).to_bits());
+        put_word(&mut bytes, EVENT_DESC + SEQ_BB_MAX + 8, 32.0f32.to_bits());
+        assert_eq!(
+            read_sequence_bounds(std::io::Cursor::new(&bytes)),
+            Some(([-5.0, -5.0, 0.0], [0.0, 0.0, 32.0]))
+        );
+        assert!(read_sequence_bounds(std::io::Cursor::new(&bytes[..EVENT_TABLE - 1])).is_none());
     }
 
     #[test]

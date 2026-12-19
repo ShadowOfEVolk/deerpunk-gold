@@ -30,7 +30,7 @@
 //! every leaf and the machinery runs with zero writes.
 
 use crate::records::{
-    i16_at, i32_at, leaf_bounds_maxs, leaf_bounds_mins, leaf_firstmarksurface,
+    bsp_header, i16_at, i32_at, leaf_bounds_maxs, leaf_bounds_mins, leaf_contents, leaf_firstmarksurface,
     leaf_nummarksurfaces, leaf_visofs, lump_table, model_headnode, model_visleafs, plane_dist,
     plane_normal, tex_lump_bytes, u16_at, Lump, LEAF_SIZE, LUMP_LEAFS, LUMP_MARKSURFACES,
     LUMP_MODELS, LUMP_NODES, LUMP_PLANES, LUMP_VISIBILITY, MODEL_SIZE, NODE_SIZE, PLANE_SIZE,
@@ -73,14 +73,7 @@ pub struct Pvs {
     /// Pin-everything row (bits `0..num_clusters`; out-of-range rows and a
     /// degenerate plan resolve here).
     all_mask: Vec<u64>,
-    /// Hull-0 tree: root node id (negative = no tree).
-    root: i32,
-    /// Per node: plane index into `plane_nd`.
-    node_plane: Vec<i32>,
-    /// Per node: i16 children (negative = leaf `-child - 1`).
-    node_children: Vec<[i16; 2]>,
-    /// Per plane: normal + dist.
-    plane_nd: Vec<([f32; 3], f32)>,
+    tree: LeafTree,
 }
 
 impl Pvs {
@@ -103,36 +96,7 @@ impl Pvs {
     /// brush-submodel leafs without vis rows). The caller maps to a cluster
     /// with `leaf - 1` ([`LEAF_NOT_IN_TREE`] when the tree is unusable).
     pub fn point_leaf(&self, p: [f32; 3]) -> u32 {
-        if self.root < 0 {
-            return LEAF_NOT_IN_TREE;
-        }
-        let mut node = self.root;
-        let mut depth = 0u32;
-        loop {
-            if node < 0 {
-                return (-node - 1) as u32;
-            }
-            depth += 1;
-            if depth > MAX_TREE_DEPTH {
-                return LEAF_NOT_IN_TREE;
-            }
-            let (children, plane_idx) = match (
-                self.node_children.get(node as usize),
-                self.node_plane.get(node as usize).copied(),
-            ) {
-                (Some(&ch), Some(pl)) if pl >= 0 => (ch, pl as usize),
-                _ => return LEAF_NOT_IN_TREE,
-            };
-            let Some(&(n, dist)) = self.plane_nd.get(plane_idx) else {
-                return LEAF_NOT_IN_TREE;
-            };
-            let d = n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - dist;
-            node = if d >= 0.0 {
-                i32::from(children[0])
-            } else {
-                i32::from(children[1])
-            };
-        }
+        self.tree.point_leaf(p)
     }
 
     /// Popcount of a mask (visible-leaf / group count for logs).
@@ -146,6 +110,174 @@ impl Pvs {
     }
 }
 
+/// The world hull without render data. Negative child `i` means leaf `-i - 1`.
+#[derive(Default)]
+pub struct LeafTree {
+    root: i32,
+    nodes: Vec<(i32, [i16; 2])>,
+    planes: Vec<([f32; 3], f32)>,
+}
+
+impl LeafTree {
+    fn read(data: &[u8], lumps: &[Lump; 15], root: i32) -> Result<Self, String> {
+        let nodes = lump_table(data, lumps[LUMP_NODES], NODE_SIZE)?;
+        let planes = lump_table(data, lumps[LUMP_PLANES], PLANE_SIZE)?;
+        Ok(Self {
+            root,
+            nodes: (0..nodes.len())
+                .map(|i| {
+                    let node = nodes.get(i).expect("index within node table");
+                    (i32_at(node, 0), [i16_at(node, 4), i16_at(node, 6)])
+                })
+                .collect(),
+            planes: (0..planes.len())
+                .map(|i| {
+                    let plane = planes.get(i).expect("index within plane table");
+                    (plane_normal(plane), plane_dist(plane))
+                })
+                .collect(),
+        })
+    }
+
+    fn split(&self, node: i32) -> Option<([i16; 2], [f32; 3], f32)> {
+        let &(plane, children) = self.nodes.get(node as usize)?;
+        let &(n, dist) = self.planes.get(plane as usize)?;
+        Some((children, n, dist))
+    }
+
+    /// Raw leaf index, including the solid void (0), or [`LEAF_NOT_IN_TREE`].
+    pub fn point_leaf(&self, p: [f32; 3]) -> u32 {
+        if self.root < 0 || !p.into_iter().all(f32::is_finite) {
+            return LEAF_NOT_IN_TREE;
+        }
+        let mut node = self.root;
+        let mut depth = 0u32;
+        loop {
+            if node < 0 {
+                return (-node - 1) as u32;
+            }
+            depth += 1;
+            if depth > MAX_TREE_DEPTH {
+                return LEAF_NOT_IN_TREE;
+            }
+            let Some((children, n, dist)) = self.split(node) else {
+                return LEAF_NOT_IN_TREE;
+            };
+            let d = crate::records::dot(n, p) - dist;
+            if !d.is_finite() {
+                return LEAF_NOT_IN_TREE;
+            }
+            node = if d >= 0.0 {
+                i32::from(children[0])
+            } else {
+                i32::from(children[1])
+            };
+        }
+    }
+
+    /// All non-void cluster indices touched by a world-space box. A split
+    /// tangent to a face counts both sides. Never return a partial result on
+    /// corrupt input; an empty list means there is no safe restriction.
+    pub fn box_clusters(
+        &self,
+        center: [f32; 3],
+        half: [f32; 3],
+        stack: &mut Vec<i32>,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        stack.clear();
+        if self.root < 0 || !half.into_iter().all(|h| h.is_finite() && h >= 0.0) {
+            return;
+        }
+        stack.push(self.root);
+        let mut remaining = self.nodes.len();
+        while let Some(node) = stack.pop() {
+            if node < 0 {
+                if node != -1 {
+                    out.push((-node - 2) as u32);
+                }
+                continue;
+            }
+            // A tree visits each internal node at most once. Bound cycles
+            // even when a broken split pushes *both* branches repeatedly.
+            let Some((children, n, dist)) = self.split(node) else {
+                out.clear();
+                return;
+            };
+            let d = crate::records::dot(n, center) - dist;
+            let r = crate::records::dot(n.map(f32::abs), half);
+            if remaining == 0 || !d.is_finite() || !r.is_finite() {
+                out.clear();
+                return;
+            }
+            remaining -= 1;
+            if d <= r {
+                stack.push(i32::from(children[1]));
+            }
+            if d >= -r {
+                stack.push(i32::from(children[0]));
+            }
+        }
+    }
+}
+
+/// Raw world VIS rows and the owned hull-0 tree, without walking faces,
+/// building render masks or retaining a second copy of the PVS matrix.
+pub struct WorldVis<'a> {
+    pub tree: LeafTree,
+    pub num_clusters: u32,
+    leafs: crate::records::Table<'a>,
+    vis: &'a [u8],
+}
+
+impl<'a> WorldVis<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<Self, String> {
+        let lumps = bsp_header(data)?;
+        let models = lump_table(data, lumps[LUMP_MODELS], MODEL_SIZE)?;
+        let world = models.get(0).ok_or("missing world model")?;
+        let leafs = lump_table(data, lumps[LUMP_LEAFS], LEAF_SIZE)?;
+        let count = model_visleafs(world);
+        if count < 0 || count as usize >= leafs.len() {
+            return Err("world visleafs outside leaf table".into());
+        }
+        let vis = tex_lump_bytes(data, lumps[LUMP_VISIBILITY]);
+        if vis.len() != lumps[LUMP_VISIBILITY].length as usize {
+            return Err("truncated visibility lump".into());
+        }
+        let tree = LeafTree::read(data, &lumps, model_headnode(world))?;
+        if tree.split(tree.root).is_none() {
+            return Err("missing world visibility tree".into());
+        }
+        Ok(Self {
+            tree,
+            num_clusters: count as u32,
+            leafs,
+            vis,
+        })
+    }
+
+    /// Load one LSB-first cluster row (leaf = cluster + 1), always including
+    /// the viewer's own cluster. False means solid, missing or invalid VIS.
+    pub fn read_row(&self, cluster: u32, row: &mut [u8]) -> bool {
+        if cluster >= self.num_clusters || row.len() != self.num_clusters.div_ceil(8) as usize {
+            return false;
+        }
+        let Some(leaf) = self.leafs.get(cluster as usize + 1) else {
+            return false;
+        };
+        let Some(tail) = self.vis.get(leaf_visofs(leaf) as usize..) else {
+            return false;
+        };
+        const CONTENTS_SOLID: i32 = -2;
+        if leaf_contents(leaf) == CONTENTS_SOLID || decompress_into(tail, row).is_none() {
+            return false;
+        }
+        row[cluster as usize / 8] |= 1 << (cluster % 8);
+        true
+    }
+}
+
 /// GoldSrc/Quake PVS row decompression (RLE of zero words: a `0x00` byte
 /// is followed by a run-length byte skipping that many zero bytes).
 /// Corrupt input (truncated, or a run overflowing the row) → `None` → the
@@ -153,6 +285,12 @@ impl Pvs {
 pub fn decompress_vis(inp: &[u8], num_clusters: u32) -> Option<Vec<u8>> {
     let row = ((num_clusters as usize) + 7) / 8;
     let mut out = vec![0u8; row];
+    decompress_into(inp, &mut out)?;
+    Some(out)
+}
+
+fn decompress_into(inp: &[u8], out: &mut [u8]) -> Option<()> {
+    let row = out.len();
     let mut o = 0usize;
     let mut p = 0usize;
     while o < row {
@@ -164,13 +302,11 @@ pub fn decompress_vis(inp: &[u8], num_clusters: u32) -> Option<Vec<u8>> {
         } else {
             let run = usize::from(*inp.get(p + 1)?);
             p += 2;
+            out.get_mut(o..o + run)?.fill(0);
             o += run;
-            if o > row {
-                return None; // run past the row: corrupt
-            }
         }
     }
-    Some(out)
+    Some(())
 }
 
 /// Build result handed to the visual builder: the plan (`None` = no
@@ -337,33 +473,7 @@ pub(crate) fn build_pvs_plan(
         }
     }
 
-    // Hull-0 tree for viewer-leaf lookup (small: plane ids + i16 children).
-    let root = model_headnode(m0);
-    let (node_plane, node_children) = match lump_table(data, lumps[LUMP_NODES], NODE_SIZE) {
-        Ok(nodes) => (
-            (0..nodes.len())
-                .map(|i| i32_at(nodes.get(i).unwrap(), 0))
-                .collect(),
-            (0..nodes.len())
-                .map(|i| {
-                    [
-                        i16_at(nodes.get(i).unwrap(), 4),
-                        i16_at(nodes.get(i).unwrap(), 6),
-                    ]
-                })
-                .collect(),
-        ),
-        Err(_) => (Vec::new(), Vec::new()),
-    };
-    let plane_nd = match lump_table(data, lumps[LUMP_PLANES], PLANE_SIZE) {
-        Ok(planes) => (0..planes.len())
-            .map(|i| {
-                let p = planes.get(i).unwrap();
-                (plane_normal(p), plane_dist(p))
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+    let tree = LeafTree::read(data, lumps, model_headnode(m0)).unwrap_or_default();
 
     // Load report (also the degenerate-map numbers the user asked for).
     let density: usize = raw
@@ -402,10 +512,7 @@ pub(crate) fn build_pvs_plan(
             degenerate,
             masks,
             all_mask,
-            root,
-            node_plane,
-            node_children,
-            plane_nd,
+            tree,
         }),
         face_leafs,
     }
@@ -431,10 +538,7 @@ fn pin_all_plan(face_leafs: Vec<Vec<u32>>) -> PvsPlan {
             degenerate: true,
             masks: Vec::new(),
             all_mask: Vec::new(),
-            root: -1,
-            node_plane: Vec::new(),
-            node_children: Vec::new(),
-            plane_nd: Vec::new(),
+            tree: LeafTree::default(),
         }),
         face_leafs,
     }
@@ -467,6 +571,47 @@ mod tests {
         // 64 clusters → 8-byte rows; full RLE to the end.
         let long = [0x00, 0x08, 0x00, 0x00];
         assert_eq!(decompress_vis(&long, 64).unwrap(), [0; 8]);
+    }
+
+    #[test]
+    fn box_clusters_include_tangents_and_drop_partial_results_on_bad_trees() {
+        let mut tree = LeafTree {
+            root: 0,
+            nodes: vec![(0, [-2, 1]), (1, [-3, -1])],
+            planes: vec![([1.0, 0.0, 0.0], 0.0), ([0.0, 0.0, 1.0], 32.0)],
+        };
+        let (mut stack, mut hits) = (Vec::new(), Vec::new());
+        assert_eq!(tree.point_leaf([-1.0, 0.0, 64.0]), 2);
+        assert_eq!(tree.point_leaf([-1.0, 0.0, 30.0]), 0);
+        tree.box_clusters([4.0, 0.0, 36.0], [4.0; 3], &mut stack, &mut hits);
+        assert_eq!(hits, [0, 1]);
+        tree.box_clusters([-8.0, 0.0, 1.0], [4.0; 3], &mut stack, &mut hits);
+        assert!(hits.is_empty());
+        tree.nodes[1].1[0] = 1;
+        tree.box_clusters([0.0, 0.0, 36.0], [4.0; 3], &mut stack, &mut hits);
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn raw_rows_skip_solid_missing_and_truncated_vis_and_reuse_the_output() {
+        let mut bytes = [0u8; 11 * LEAF_SIZE];
+        for (leaf, contents, offset) in [(1, -1i32, 0i32), (2, -2, 0), (3, -1, -1), (4, -1, 3)] {
+            bytes[leaf * LEAF_SIZE..][..4].copy_from_slice(&contents.to_le_bytes());
+            bytes[leaf * LEAF_SIZE + 4..][..4].copy_from_slice(&offset.to_le_bytes());
+        }
+        let lump = Lump { offset: 0, length: bytes.len() as u32 };
+        let vis = WorldVis {
+            tree: LeafTree::default(),
+            num_clusters: 10,
+            leafs: lump_table(&bytes, lump, LEAF_SIZE).unwrap(),
+            vis: &[0, 1, 2, 0],
+        };
+        let mut row = [0xff; 2];
+        assert!(vis.read_row(0, &mut row));
+        assert_eq!(row, [1, 2]);
+        for cluster in [1, 2, 3, 10] {
+            assert!(!vis.read_row(cluster, &mut row));
+        }
     }
 
     /// LEB32 helper for lump descriptors.
