@@ -4,7 +4,7 @@ use crate::entities::{map_entities, map_model_bounds};
 use crate::loaders::bsp::{parse_query, BspQuery};
 use crate::mesh::model_mesh;
 use crate::records::*;
-use crate::visual::{first_frame_name, texture_rgba, world_visual};
+use crate::visual::{texture_rgba, world_visual};
 use crate::*;
 
 /// Fixture map under `$GOLD_GAMEDIR`; `None` when the env var is unset.
@@ -83,12 +83,7 @@ fn world_visual_oldlifehome() {
     );
 
     let wv = world_visual(&path).expect("world_visual");
-    // Texture groups: one per (model, distinct resolved miptex), sorted
-    // by (model, texture). oldlifehome uses 32 distinct non-tool miptex
-    // names → ~29 worldspawn groups (animated chains collapse to their
-    // first frame, wall02..05 → wall01; the 22 empty-name miptex faces
-    // share the `unnamed:missing` white-fallback group) PLUS brush
-    // submodel groups for the func_* entities.
+    // Worldspawn groups split by texture and visible leaf, brush groups by model and texture.
     assert!(
         wv.groups.len() >= 28,
         "expected ~30 world textures plus brush groups, got {}",
@@ -291,6 +286,42 @@ fn world_visual_oldlifehome() {
 }
 
 #[test]
+fn closed_door_edges_do_not_glow_when_the_brush_opens() {
+    let Some(path) = test_bsp() else {
+        return;
+    };
+    let visual = world_visual(&path).unwrap();
+    let atlas = visual.lightmap.as_ref().unwrap();
+    let color_width = if visual.deluxe {
+        atlas.width / 2
+    } else {
+        atlas.width
+    };
+    let mut dark_edges = 0;
+    for group in visual
+        .groups
+        .iter()
+        .filter(|g| g.model != 0 && g.texture.eq_ignore_ascii_case("DOORWH"))
+    {
+        for vertex in group.mesh.vertex_bytes.chunks_exact(56) {
+            let read = |offset| f32::from_le_bytes(vertex[offset..offset + 4].try_into().unwrap());
+            if read(LM_STYLES_OFF) != 63.0 {
+                continue;
+            }
+            let x = (read(LM_UV_OFF) * color_width as f32) as usize;
+            let y = (read(LM_UV_OFF + 4) * atlas.height as f32) as usize;
+            for band in 0..4 {
+                let row = y + band * atlas.height as usize / 4;
+                let offset = (row * atlas.width as usize + x) * 4;
+                assert_eq!(&atlas.pixels[offset..offset + 3], &[0; 3]);
+            }
+            dark_edges += 1;
+        }
+    }
+    assert!(dark_edges > 0, "fixture has no stripped door-edge lighting");
+}
+
+#[test]
 fn brush_groups_cover_entity_submodels() {
     let Some(path) = test_bsp() else {
         eprintln!("skipping: GOLD_GAMEDIR unset");
@@ -444,15 +475,22 @@ fn loader_query_fragments() {
 }
 
 #[test]
-fn first_frame_chain_walks_down() {
-    let names = ["water1", "water2", "water3"];
-    let exists = |n: &str| names.contains(&n);
-    assert_eq!(first_frame_name("water3", &exists), "water1");
-    assert_eq!(first_frame_name("water2", &exists), "water1");
-    assert_eq!(first_frame_name("water1", &exists), "water1");
-    // Non-chain names pass through.
-    assert_eq!(first_frame_name("wall01", &exists), "wall01");
-    assert_eq!(first_frame_name("metal", &exists), "metal");
-    // Digits that are not trailing (e.g. "2wardrobedw") are not chains.
-    assert_eq!(first_frame_name("2wardrobedw", &exists), "2wardrobedw");
+fn numbered_wallpapers_keep_their_own_groups_and_wad_pixels() {
+    let Some(path) = test_bsp().filter(|p| p.is_file()) else {
+        return;
+    };
+    let gamedir = path.parent().unwrap().parent().unwrap();
+    let wad = crate::WadFile::load(&gamedir.join("darkdemo.wad")).unwrap();
+    let world = world_visual(&path).unwrap();
+    for name in ["WALL01", "WALL02", "WALL03", "WALL04", "WALL05"] {
+        assert!(
+            world
+                .groups
+                .iter()
+                .any(|g| g.model == 0 && g.texture.eq_ignore_ascii_case(name)),
+            "missing distinct world group for {name}"
+        );
+        let image = texture_rgba(&path, name).unwrap();
+        assert!(image.pixels == wad.get(name).unwrap().rgba, "{name}");
+    }
 }

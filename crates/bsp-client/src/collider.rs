@@ -72,6 +72,7 @@ fn attach_brush_collider(
     entity: EntityId,
     parts: &[ColliderPart],
     body: BrushBody,
+    category: u32,
 ) -> Option<u32> {
     let handle = api.physics.create_parts(parts);
     if handle == 0 {
@@ -85,11 +86,7 @@ fn attach_brush_collider(
             TransformComponent::default(),
         );
     }
-    // category TERRAIN, not 0: a Rapier collider with memberships = 0
-    // intersects no query filter (interaction rule is memberships ∩ filter on
-    // both sides), so capsule casts would never see it. Engine static
-    // colliders use TERRAIN.
-    let mut collider = Collider::static_parts(handle, categories::TERRAIN, 0xFFFF);
+    let mut collider = Collider::static_parts(handle, category, 0xFFFF);
     if body == BrushBody::Kinematic {
         // Kinematic: the replicated entity transform is the pose and the
         // backend teleports the body to it each tick.
@@ -123,11 +120,14 @@ fn attach_brush_collider(
 /// scratch. `worldspawn_entity` comes from the replicated-worldspawn OnAdd
 /// hook. Any failure (missing BSP, physics backend unavailable) is logged and
 /// leaves no shape registered; the one attempt is still spent.
+/// `brush_category` runs once per attached submodel, not on every query.
+/// Worldspawn always uses `TERRAIN`.
 pub fn ensure_map_colliders(
     api: &EngineApi,
     state: &mut MapColliderState,
     worldspawn_entity: Option<EntityId>,
     bsp_path: &Path,
+    brush_category: impl Fn(EntityId) -> u32,
 ) {
     if state.models.is_none() {
         if state.tried {
@@ -201,6 +201,7 @@ pub fn ensure_map_colliders(
                     entity,
                     &model.parts,
                     BrushBody::Static,
+                    categories::TERRAIN,
                 ) {
                     log::info!(
                         "[gold-bsp] map collider: {} parts (worldspawn {entity:#x})",
@@ -260,7 +261,9 @@ pub fn ensure_map_colliders(
         } else {
             BrushBody::Static
         };
-        if let Some(parts) = attach_brush_collider(api, world, entity, &model.parts, body) {
+        if let Some(parts) = attach_brush_collider(
+            api, world, entity, &model.parts, body, brush_category(entity),
+        ) {
             state.entities.insert(entity, parts);
         }
     }

@@ -260,10 +260,31 @@ const UV_OFFSET: usize = 24;
 
 type Matrix3x4 = [[f32; 4]; 3];
 
+/// Local axes for static vertices and normals. Skinned rigs use clip axes.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum StaticBasis {
+    Authored,
+    ForwardY,
+}
+
+impl StaticBasis {
+    fn transform(self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        match self {
+            Self::Authored => [x, y, z],
+            Self::ForwardY => [-y, x, z],
+        }
+    }
+}
+
 /// Parses a `.mdl` file into meshes and textures.
 ///
 /// Errors are human-readable strings prefixed with the file name.
 pub fn load(path: impl AsRef<Path>) -> Result<StudioModelData, String> {
+    load_in_basis(path, StaticBasis::ForwardY)
+}
+
+/// Load bind-pose geometry in an explicit frame, before computing bounds.
+pub fn load_in_basis(path: impl AsRef<Path>, basis: StaticBasis) -> Result<StudioModelData, String> {
     let path = path.as_ref();
     let bytes =
         std::fs::read(path).map_err(|e| format!("studio: cannot read {}: {e}", path.display()))?;
@@ -271,21 +292,28 @@ pub fn load(path: impl AsRef<Path>) -> Result<StudioModelData, String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    parse(&bytes, &label)
+    parse(&bytes, &label, basis)
 }
 
 /// Position of one studio attachment in the MDL's coordinate system.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StudioAttachment {
+    name: [u8; 32],
     pub bone: usize,
     pub origin: [f32; 3],
     pub bind_position: [f32; 3],
 }
 
 impl StudioAttachment {
+    /// Authored attachment name, excluding the fixed-width field's NUL padding.
+    pub fn name(&self) -> Option<&str> {
+        let len = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+        std::str::from_utf8(&self.name[..len]).ok()
+    }
+
     /// Bind position in the basis used by the static meshes returned by `load`.
     pub fn static_model_position(&self) -> [f32; 3] {
-        static_model_basis(self.bind_position)
+        StaticBasis::ForwardY.transform(self.bind_position)
     }
 }
 
@@ -345,15 +373,11 @@ pub fn read_attachment(data: &[u8], index: usize) -> Result<Option<StudioAttachm
         return Err(rd.err(format!("non-finite position for attachment {index}")));
     }
     Ok(Some(StudioAttachment {
+        name: table[start..start + 32].try_into().unwrap(),
         bone,
         origin,
         bind_position: position,
     }))
-}
-
-/// Apply the static model's +90° yaw after its bone pose.
-fn static_model_basis([x, y, z]: [f32; 3]) -> [f32; 3] {
-    [-y, x, z]
 }
 
 struct Rd<'a> {
@@ -511,7 +535,7 @@ fn rotate_vector(m: &Matrix3x4, n: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
+fn parse(data: &[u8], label: &str, basis: StaticBasis) -> Result<StudioModelData, String> {
     let rd = Rd { data, label };
     if data.len() < HEADER_SIZE {
         return Err(rd.err(format!(
@@ -849,12 +873,11 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
                     )));
                 }
             }
-            // Weighted models compile vertices and normals into model space
-            // already; only the static +90° yaw remains to apply.
+            // Weighted models already store vertices and normals in model space.
             let mut positions = Vec::with_capacity(numverts);
             for v in 0..numverts {
                 let p = f32x3(&vert_data[v * 12..v * 12 + 12]);
-                positions.push(static_model_basis(if weighted {
+                positions.push(basis.transform(if weighted {
                     p
                 } else {
                     transform_point(&bone_for(vertinfo[v]), p)
@@ -863,7 +886,7 @@ fn parse(data: &[u8], label: &str) -> Result<StudioModelData, String> {
             let mut normals = Vec::with_capacity(numnorms);
             for n in 0..numnorms {
                 let nrm = f32x3(&norm_data[n * 12..n * 12 + 12]);
-                normals.push(static_model_basis(if weighted {
+                normals.push(basis.transform(if weighted {
                     nrm
                 } else {
                     rotate_vector(&bone_for(norminfo[n]), nrm)
@@ -1322,7 +1345,9 @@ mod tests {
             mdl[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
 
+        mdl[attachment_start..attachment_start + 5].copy_from_slice(b"tip\0x");
         let attachment = read_attachment(&mdl, 0).unwrap().unwrap();
+        assert_eq!(attachment.name(), Some("tip"));
         // Hamilton product q_z(90°) * q_y(45°) * q_x(90°).
         let (s, c) = (std::f32::consts::FRAC_PI_4 * 0.5).sin_cos();
         let a = (c - s) * 0.5;
@@ -1416,6 +1441,35 @@ mod tests {
         );
         assert!(max[2] - min[2] > 20.0, "z span {:?}", max[2] - min[2]);
         assert!(max[1] - min[1] > 20.0, "y span {:?}", max[1] - min[1]);
+    }
+
+    #[test]
+    fn explicit_map_yaw_preserves_clock_geometry_and_shading() {
+        let Some(dir) = models_dir() else {
+            return;
+        };
+        let path = dir.join("clock.mdl");
+        let authored = load_in_basis(&path, StaticBasis::Authored).unwrap();
+        let legacy = load(&path).unwrap();
+        let raw = authored.resolve(0, 0);
+        let rotated = legacy.resolve(0, 0);
+        let clock = &raw.parts[0].mesh;
+        let expected = &rotated.parts[0].mesh;
+        assert!(clock.bounds_max[0] - clock.bounds_min[0] > 20.0);
+        assert!((1.0..4.0).contains(&(clock.bounds_max[1] - clock.bounds_min[1])));
+        assert_eq!(clock.indices, expected.indices);
+        assert_eq!(clock.vertex_bytes.len(), expected.vertex_bytes.len());
+        for (a, b) in clock
+            .vertex_bytes
+            .chunks_exact(VERTEX_STRIDE)
+            .zip(expected.vertex_bytes.chunks_exact(VERTEX_STRIDE))
+        {
+            for off in [0, 12] {
+                let [x, y, z] = f32x3(&a[off..off + 12]);
+                assert_eq!([-y, x, z], f32x3(&b[off..off + 12]));
+            }
+            assert_eq!(&a[UV_OFFSET..], &b[UV_OFFSET..]);
+        }
     }
 
     #[test]
@@ -1789,7 +1843,7 @@ mod tests {
             return;
         };
         let (mut bytes, record, pixel_off, palette_off, num_pixels) = standfan_fixture(&dir);
-        let masked = parse(&bytes, "standfan.mdl")
+        let masked = parse(&bytes, "standfan.mdl", StaticBasis::ForwardY)
             .expect("standfan parses")
             .textures
             .remove(0);
@@ -1799,7 +1853,7 @@ mod tests {
         let flags = u32::from_le_bytes(bytes[flags_off..flags_off + 4].try_into().unwrap());
         bytes[flags_off..flags_off + 4].copy_from_slice(&(flags & !STUDIO_NF_MASKED).to_le_bytes());
 
-        let plain = parse(&bytes, "standfan.mdl")
+        let plain = parse(&bytes, "standfan.mdl", StaticBasis::ForwardY)
             .expect("flag-cleared standfan parses")
             .textures
             .remove(0);

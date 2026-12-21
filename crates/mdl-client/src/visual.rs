@@ -172,6 +172,7 @@ impl StudioVisual {
 /// unchanged entity never re-resolves (fs probe + String).
 pub struct StudioMeta {
     pub name: String,
+    pub basis: gold_mdl_common::StaticBasis,
     pub body: u32,
     pub skin: u32,
     /// Quantized lightstyle level (0..`LIT_LEVELS`) the groups were set
@@ -241,8 +242,9 @@ pub fn load_studio_model(
     api: &EngineApi,
     tex_uploaded: &mut HashSet<String>,
     model: &str,
+    basis: gold_mdl_common::StaticBasis,
 ) -> StudioVisual {
-    let data = match gold_mdl_common::load(model) {
+    let data = match gold_mdl_common::load_in_basis(model, basis) {
         Ok(data) => data,
         Err(e) => {
             log::error!("[gold-mdl] studio model load '{model}': {e}");

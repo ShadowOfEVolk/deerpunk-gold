@@ -10,7 +10,7 @@ use deerpunk_engine_common::physics::RigidBody;
 use deerpunk_engine_sdk::engine::components::TransformComponent;
 use deerpunk_engine_sdk::engine::physics::{
     abi::{Collider, BODY_TYPE_KINEMATIC},
-    categories, encode_shape_box, encode_shape_convex, encode_shape_trimesh, PhysCollider,
+    encode_shape_box, encode_shape_convex, encode_shape_trimesh, PhysCollider,
 };
 use deerpunk_engine_sdk::physics::ColliderPart;
 use deerpunk_engine_sdk::world::WorldApiResolved;
@@ -126,7 +126,7 @@ pub fn generate_shapes(
 /// `TransformComponent` is set first **only when the entity has none** — the
 /// backend's `PhysCollider` OnSet observer reads the transform for the body
 /// pose: identity for world-baked ([`BrushBody::Static`]) geometry, the entity
-/// pivot for a kinematic brush. Category `TERRAIN`, not 0: a Rapier collider
+/// pivot for a kinematic brush. Use nonzero categories: a Rapier collider
 /// with memberships = 0 intersects no query filter and capsule casts would
 /// never see it. [`BrushBody::Kinematic`] also sets `RigidBody`, which is what
 /// makes the backend run its per-tick pose prepare for the entity. Returns the
@@ -137,6 +137,7 @@ pub fn attach_brush_collider(
     entity: EntityId,
     parts: &[ColliderPart],
     body: BrushBody,
+    category: u32,
 ) -> Option<u32> {
     let handle = api.physics.create_parts(parts);
     if handle == 0 {
@@ -150,7 +151,7 @@ pub fn attach_brush_collider(
             TransformComponent::default(),
         );
     }
-    let mut collider = Collider::static_parts(handle, categories::TERRAIN, 0xFFFF);
+    let mut collider = Collider::static_parts(handle, category, 0xFFFF);
     if body == BrushBody::Kinematic {
         collider.body_type = BODY_TYPE_KINEMATIC;
         world.set(

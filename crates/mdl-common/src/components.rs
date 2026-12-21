@@ -41,6 +41,10 @@ pub struct StudioModel {
     /// already travel as U32.
     #[layout(prefab, replicate(cold), save)]
     pub player_frame: u32,
+    /// Keep the MDL bind axes for static geometry. Fixed by the prefab;
+    /// animated models take their basis from the selected sequence.
+    #[layout(prefab, save)]
+    pub authored_axes: u32,
 }
 
 // `Default` cannot be derived for `[u8; 64]` — same as `WorldspawnComponent`.
@@ -51,11 +55,21 @@ impl Default for StudioModel {
             body: 0,
             skin: 0,
             player_frame: 0,
+            authored_axes: 0,
         }
     }
 }
 
 impl StudioModel {
+    /// Both collision geometry and rendering must use the same local axes.
+    pub fn static_basis(&self) -> crate::StaticBasis {
+        if self.authored_axes != 0 {
+            crate::StaticBasis::Authored
+        } else {
+            crate::StaticBasis::ForwardY
+        }
+    }
+
     /// Model at the given path (truncated to 63 bytes + NUL).
     pub fn from_name(name: &str) -> Self {
         let mut this = Self::default();
@@ -98,6 +112,7 @@ impl PrefabFromValue for StudioModel {
             .get("player_frame")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
+        this.authored_axes = u32::from(value.get("authored_axes") == Some(&Value::Bool(true)));
         this
     }
 }

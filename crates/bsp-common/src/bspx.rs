@@ -3,6 +3,9 @@ use std::ops::Range;
 
 const HEADER: usize = 4 + 15 * 8;
 const ENTRY: usize = 32;
+const XASH_V4: &[u8; 8] = b"XASH\x04\0\0\0";
+const XASH_TABLE: usize = HEADER + XASH_V4.len();
+const XASH_END: usize = XASH_TABLE + 12 * 8;
 
 fn int(bytes: &[u8]) -> usize {
     u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize
@@ -31,7 +34,14 @@ fn directory(bsp: &[u8]) -> Result<Directory<'_>, String> {
     if bsp.len() < HEADER || bsp.len() > i32::MAX as usize || int(bsp) != 30 {
         return Err("invalid BSP30 header or size".into());
     }
-    let mut end = HEADER;
+    let mut end = if bsp.get(HEADER..XASH_TABLE) == Some(XASH_V4) {
+        if bsp.len() < XASH_END {
+            return Err("truncated XASH directory".into());
+        }
+        XASH_END
+    } else {
+        HEADER
+    };
     for entry in bsp[4..HEADER].chunks_exact(8) {
         if int(&entry[4..]) != 0 {
             end = end.max(span(entry, HEADER, bsp.len())?.end);
@@ -79,6 +89,29 @@ pub fn get<'a>(bsp: &'a [u8], name: &str) -> Result<Option<&'a [u8]>, String> {
         .map(|(_, r)| &bsp[r]))
 }
 
+// PrimeXT can store XASH v4 lumps on either side of the BSPX insertion point.
+// Their directory precedes the standard data and stores absolute file offsets.
+fn relocate_xash(
+    header: &mut [u8],
+    old: Range<usize>,
+    new_end: usize,
+    file_len: usize,
+) -> Result<(), String> {
+    for lump in header[XASH_TABLE..XASH_END].chunks_exact_mut(8) {
+        if int(lump) == 0 && int(&lump[4..]) == 0 {
+            continue;
+        }
+        let range = span(lump, XASH_END, file_len)?;
+        if range.start >= old.end {
+            let pos = new_end + (range.start - old.end);
+            lump[..4].copy_from_slice(&(pos as u32).to_le_bytes());
+        } else if range.end > old.start {
+            return Err("XASH lump overlaps BSPX directory or payload".into());
+        }
+    }
+    Ok(())
+}
+
 /// Replace one extension, retaining the original standard lumps and unrelated trailing bytes.
 pub fn put(bsp: &[u8], name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     if !valid(name) {
@@ -101,12 +134,22 @@ pub fn put(bsp: &[u8], name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
                 .filter(|&x| x <= i32::MAX as usize)
         })
         .ok_or("BSPX payload overflow")?;
-    if entries.len() > 4096 || tail.len() > i32::MAX as usize - total {
+    let xash = bsp.get(HEADER..XASH_TABLE) == Some(XASH_V4);
+    // Keep the shift a multiple of four even for odd-sized BSPX entries.
+    let total = if xash && !tail.is_empty() {
+        total + dir.end.wrapping_sub(total) % 4
+    } else {
+        total
+    };
+    if entries.len() > 4096 || total > i32::MAX as usize - tail.len() {
         return Err("BSPX too large".into());
     }
     let mut out = Vec::with_capacity(total + tail.len());
     out.extend_from_slice(&bsp[..dir.start.min(bsp.len())]);
     out.resize(dir.start, 0);
+    if xash {
+        relocate_xash(&mut out, dir.start..dir.end, total, bsp.len())?;
+    }
     out.extend_from_slice(b"BSPX");
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     out.resize(header_end, 0);
@@ -119,6 +162,7 @@ pub fn put(bsp: &[u8], name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
         out.resize(pos, 0);
         out.extend_from_slice(bytes);
     }
+    out.resize(total, 0);
     out.extend_from_slice(tail);
     Ok(out)
 }
@@ -126,6 +170,40 @@ pub fn put(bsp: &[u8], name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inserting_and_resizing_bspx_preserves_xash_lighting() {
+        let mut map = vec![0; XASH_END];
+        map[0] = 30;
+        map[HEADER..XASH_TABLE].copy_from_slice(b"XASH\x04\0\0\0");
+        let before = XASH_TABLE + 8;
+        map[before..before + 4].copy_from_slice(&(XASH_END as u32).to_le_bytes());
+        map[before + 4] = 4;
+        map.extend_from_slice(b"info");
+        let standard = map.len() as u32;
+        map[4..8].copy_from_slice(&standard.to_le_bytes());
+        map[8] = 4;
+        map.extend_from_slice(b"base");
+        let extra = map.len() as u32;
+        map[XASH_TABLE..XASH_TABLE + 4].copy_from_slice(&extra.to_le_bytes());
+        map[XASH_TABLE + 4] = 3;
+        map.extend_from_slice(&[128, 200, 180]);
+        for data in [b"odd".as_slice(), b"longer payload", b"x"] {
+            map = put(&map, "AUDIO", data).unwrap();
+            assert_eq!(get(&map, "AUDIO").unwrap(), Some(data));
+            assert_eq!(int(&map[before..]), XASH_END);
+            assert_eq!(&map[XASH_END..XASH_END + 8], b"infobase");
+            assert_eq!(int(&map[XASH_TABLE..]) % 4, 0);
+            assert_eq!(
+                crate::lightmap::extra_deluxe_lump(&map).unwrap(),
+                &[128, 200, 180]
+            );
+            assert_eq!(put(&map, "AUDIO", data).unwrap(), map);
+        }
+        map[XASH_TABLE..XASH_TABLE + 4].copy_from_slice(&extra.to_le_bytes());
+        assert!(put(&map, "AUDIO", b"replacement").is_err());
+    }
+
     #[test]
     fn bspx_aligned_roundtrip_and_bounds() {
         let mut b = vec![0; HEADER + 1];

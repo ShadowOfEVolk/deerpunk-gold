@@ -1251,6 +1251,8 @@ struct AnimEntry {
     skin: u32,
     /// Mask without the `hands`/`head` bodyparts (LocalPlayer, first person).
     fp_hide: bool,
+    /// Optional second view draws only the parts suppressed by the first-person mask.
+    extra_view: Option<(EntityId, Box<[u64]>)>,
     /// Last written `StudioAnim.sequence` value.
     last_sequence: Option<u32>,
 }
@@ -1292,10 +1294,19 @@ fn free_model(api: &EngineApi, model: ModelAnim) {
     }
 }
 
-/// Remove an entity's visual: bone buffer and model refcount (`models` — the
-/// record owner's model cache). There are no children — the visual hangs on
-/// the entity itself and dies with it.
-fn destroy_entry(api: &EngineApi, models: &mut HashMap<ModelKey, ModelAnim>, entry: AnimEntry) {
+impl AnimEntry {
+    fn remove_extra_view(&mut self, api: &EngineApi) {
+        if let Some((child, _mask)) = self.extra_view.take() {
+            if api.client_world.is_alive(child) {
+                api.client_world.destroy(child);
+            }
+        }
+    }
+}
+
+/// Detach secondary geometry before its palette and group tables disappear.
+fn destroy_entry(api: &EngineApi, models: &mut HashMap<ModelKey, ModelAnim>, mut entry: AnimEntry) {
+    entry.remove_extra_view(api);
     if entry.bone_buffer != 0 {
         api.bone_buffer.free(entry.bone_buffer);
     }
@@ -1314,6 +1325,46 @@ impl AnimState {
         Self {
             socket_joints: joints,
             ..Self::default()
+        }
+    }
+
+    /// Show the first-person-hidden parts on a separate render layer without
+    /// allocating another palette or evaluating the animation twice.
+    pub fn show_hidden_parts(&mut self, api: &EngineApi, entity: EntityId, layer: u32) {
+        let Some(entry) = self.entries.get_mut(&entity).filter(|e| e.fp_hide) else {
+            return;
+        };
+        let w = &api.client_world;
+        if entry.extra_view.is_none() {
+            let Some(visual) = self.models.get_mut(&entry.key).and_then(|m| m.visual.as_mut()) else {
+                return;
+            };
+            let mut full = visual.multimesh_value(0, entry.body, entry.skin, false);
+            let visible = visual.multimesh_value(0, entry.body, entry.skin, true);
+            // SAFETY: both rows are owned by this live visual, with matching group order.
+            let (all, first) = unsafe { (full.mask_words_slice(), visible.mask_words_slice()) };
+            let extra: Box<[u64]> = all.iter().zip(first).map(|(a, b)| a & !b).collect();
+            if extra.len() <= full.mask.len() {
+                full.mask[..extra.len()].copy_from_slice(&extra);
+            } else {
+                full.mask[0] = extra.as_ptr() as u64;
+            }
+            full.layer_mask = layer;
+            let child = w.spawn();
+            use deerpunk_engine_sdk::engine::components::TransformComponent;
+            w.set(child, TransformComponent::index(), TransformComponent::default());
+            w.set_parent(child, Some(entity));
+            w.set(child, SkinnedMesh3D::index(), SkinnedMesh3D::new(entry.bone_buffer));
+            w.set(child, MultiMesh3D::index(), full);
+            entry.extra_view = Some((child, extra));
+        }
+        if let Some((child, _)) = &entry.extra_view {
+            let id = MeshUniformAux::index();
+            if let Some(aux) = w.get::<MeshUniformAux>(entity, id) {
+                if w.get::<MeshUniformAux>(*child, id).map(|a| a.value) != Some(aux.value) {
+                    w.set(*child, id, aux);
+                }
+            }
         }
     }
 
@@ -1561,6 +1612,7 @@ pub fn ensure_entity(
             // mask change is one mask (mesh/groups the same, the bone palette
             // lives on the entity and is not recreated).
             if entry.body != body || entry.skin != skin || entry.fp_hide != fp_hide {
+                entry.remove_extra_view(api);
                 let Some(model) = anim.models.get_mut(&key) else {
                     return false;
                 };
@@ -1647,6 +1699,7 @@ pub fn ensure_entity(
             body,
             skin,
             fp_hide,
+            extra_view: None,
             last_sequence: None,
         },
     );

@@ -76,10 +76,10 @@ pub fn read_sequence_bounds(
     if min == max {
         return None;
     }
-    // Animated clips carry their own basis; static mesh loading applies a
-    // quarter turn. A shared model can be instantiated either way.
-    let a = crate::static_model_basis(min);
-    let b = crate::static_model_basis(max);
+    // One model may be instantiated in either local frame; visibility
+    // bounds are cached by path and must cover both.
+    let a = crate::StaticBasis::ForwardY.transform(min);
+    let b = crate::StaticBasis::ForwardY.transform(max);
     for i in 0..3 {
         min[i] = min[i].min(a[i]).min(b[i]);
         max[i] = max[i].max(a[i]).max(b[i]);

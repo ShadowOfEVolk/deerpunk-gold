@@ -242,6 +242,8 @@ pub struct LmAtlas {
     /// UV of the reserved white tile's center (band 0) — the sample target
     /// for faces without lightmap data (fullbright).
     pub white_uv: [f32; 2],
+    /// Black across every band, for baked faces whose zero layers were stripped.
+    pub black_uv: [f32; 2],
     /// Deluxemap presence flag (XASH v4 extra lump 0 or a `.dlit` sidecar,
     /// validated against the lighting lump).
     pub deluxe: bool,
@@ -257,8 +259,8 @@ pub struct LmAtlas {
 impl LmAtlas {
     /// Place every face's tile once (shelf-packed, tall tiles first), then
     /// blit all 4 style slots per face. Faces with `nstyles == 0` are
-    /// skipped; a 1×1 white tile is reserved first for the fullbright
-    /// path. The band height starts just above the tallest tile and grows
+    /// skipped; one padded white and one padded black sample share the
+    /// first reservation. The band height starts just above the tallest tile and grows
     /// until the shelf pack fits [`MAX_ATLAS_WIDTH`].
     /// `deluxe`: raw XASH v4 extra lump 0 bytes (or a `.dlit` sidecar).
     /// Accepted when its texel count matches the color lump's (RGB color:
@@ -313,7 +315,7 @@ impl LmAtlas {
             max_h = max_h.max(f.height);
             area += (f.width as u64 + 2) * (f.height as u64 + 2);
         }
-        let total = faces.iter().flatten().count() + 1; // + white tile
+        let total = faces.iter().flatten().count() + 1; // + fallback samples
         let band_cap = MAX_ATLAS_WIDTH / (1 + u32::from(deluxe.is_some()));
         if max_w > band_cap {
             // A single tile wider than the capped band cannot pack deluxe.
@@ -368,7 +370,8 @@ impl LmAtlas {
     ) -> Option<Vec<(u32, u32)>> {
         let mut placed: Vec<(u32, u32)> = Vec::new();
         let mut packer = ShelfPacker::new(band_cap, slot_h);
-        placed.push(packer.alloc(1, 1)?); // reserved white tile
+        // One six-pixel span including padding: white at x, black at x+3.
+        placed.push(packer.alloc(4, 1)?);
         for &i in order {
             let f = faces[i].as_ref().unwrap();
             placed.push(packer.alloc(f.width, f.height)?);
@@ -383,7 +386,7 @@ impl LmAtlas {
         order: &[usize],
         _slot_h: u32,
     ) -> u32 {
-        let mut w = 3; // white tile + borders
+        let mut w = 6; // both fallback samples + borders
         for (p, &i) in placed.iter().skip(1).zip(order.iter()) {
             let f = faces[i].as_ref().unwrap();
             w = w.max(p.0 + f.width + 1);
@@ -408,6 +411,7 @@ impl LmAtlas {
         let mut dx_pixels = deluxe.map(|_| vec![0u8; (width * height * 4) as usize]);
 
         let white = placed[0];
+        let black_x = white.0 + 3;
         for band in 0..STYLE_SLOTS as u32 {
             blit_padded(
                 &mut pixels,
@@ -441,6 +445,9 @@ impl LmAtlas {
             (white.0 as f32 + 0.5) / width as f32,
             (white.1 as f32 + 0.5) / height as f32,
         ];
+
+        // The black tile and its padding are zero-initialized in every band.
+        let black_uv = [(black_x as f32 + 0.5) / width as f32, white_uv[1]];
 
         let bpt = lighting.bytes_per_texel();
         for (&i, &(x, y)) in order.iter().zip(placed.iter().skip(1)) {
@@ -537,6 +544,7 @@ impl LmAtlas {
             slot_h,
             pixels: final_pixels,
             white_uv,
+            black_uv,
             deluxe: packed,
             uv_width: width,
         }

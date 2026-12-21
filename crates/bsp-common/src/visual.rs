@@ -192,6 +192,7 @@ pub(crate) struct WalkFace {
     miptex: i32,
     styles: [u8; 4],
     pub(crate) lightofs: i32,
+    tex_special: bool,
 }
 
 /// Test-only stub walk face: the private fields are lightmap inputs the
@@ -209,6 +210,7 @@ pub(crate) fn walk_face_stub(model: u32) -> WalkFace {
         miptex: 0,
         styles: [0; 4],
         lightofs: -1,
+        tex_special: false,
     }
 }
 
@@ -398,6 +400,7 @@ pub(crate) fn walk_bsp_faces(
             miptex,
             styles,
             lightofs,
+            tex_special: i32_at(ti, 36) & 1 != 0,
         });
     }
     if walk.is_empty() {
@@ -412,6 +415,39 @@ pub(crate) fn walk_bsp_faces(
         faces_skipped
     );
     Ok((walk, face_to_walk))
+}
+
+impl WalkFace {
+    fn lightmap_sample(
+        &self,
+        vertex: usize,
+        slot: Option<&lightmap::FaceLightmap>,
+        atlas: Option<&lightmap::LmAtlas>,
+        lighting_len: usize,
+    ) -> ([f32; 2], [f32; 4]) {
+        let unused = [lightmap::UNUSED_STYLE_ROW as f32; 4];
+        let Some(atlas) = atlas else {
+            return ([0.5, 0.5], unused);
+        };
+        if let Some(tile) = slot {
+            return (
+                lightmap::lm_uv(tile, atlas, self.s[vertex], self.t[vertex]),
+                tile.styles.map(f32::from),
+            );
+        }
+        // PXRad strips all-black styles but retains the current write
+        // offset, which can be the end of the lump. Never sample the next
+        // face's block. TEX_SPECIAL and -1 mean deliberately unlit.
+        let stripped = !self.tex_special
+            && self.styles == [255; 4]
+            && (self.lightofs as usize) <= lighting_len;
+        let uv = if stripped {
+            atlas.black_uv
+        } else {
+            atlas.white_uv
+        };
+        (uv, unused)
+    }
 }
 
 /// Build the whole visual from raw BSP bytes.
@@ -440,7 +476,6 @@ fn world_visual_from_bytes(
     // Group key = the resolved texture's own name (wad entry / BSP-embedded
     // entry). Unresolvable names form per-name fallback groups
     // `<name>:missing` sampling a 1×1 white via the loader.
-    let in_wads = |name: &str| wads.iter().any(|w| w.get(name).is_some());
     struct GroupInfo {
         width: u32,
         height: u32,
@@ -457,7 +492,7 @@ fn world_visual_from_bytes(
             Some(e) => {
                 let key = e.name.to_ascii_lowercase();
                 let hit = resolved.entry(key).or_insert_with(|| {
-                    resolve_entry_pixels(e, tex_lump, wads, &in_wads)
+                    resolve_entry_pixels(e, tex_lump, wads)
                         .filter(|t| t.width != 0 && t.height != 0)
                         .map(|t| (t.name, t.width, t.height))
                 });
@@ -513,7 +548,6 @@ fn world_visual_from_bytes(
     // (`Mesh::lightmap_uvs`/`lightmap_styles` stay empty — the brush shader
     // consumes the prepacked bytes). Native UVs: texcoord / texsize, may
     // exceed [0, 1] — the repeat sampler tiles.
-    let white_uv = lm_atlas.as_ref().map_or([0.5, 0.5], |a| a.white_uv);
     let mut tex_groups: Vec<TexGroup> = Vec::with_capacity(groups.len());
     let mut world_mesh = Mesh::empty();
     for ((model, texture, leaf), info) in &groups {
@@ -529,21 +563,8 @@ fn world_visual_from_bytes(
                 for v in 0..f.positions.len() {
                     let u = (f.s[v] / tw) as f32;
                     let vv = (f.t[v] / th) as f32;
-                    let (lmu, rows) = match lm {
-                        Some(l) => (
-                            lightmap::lm_uv(l, lm_atlas.as_ref().unwrap(), f.s[v], f.t[v]),
-                            [
-                                l.styles[0] as f32,
-                                l.styles[1] as f32,
-                                l.styles[2] as f32,
-                                l.styles[3] as f32,
-                            ],
-                        ),
-                        // No lightmap data (lightofs < 0 or styleless): classic
-                        // GoldSrc fullbright — the reserved 1×1 white tile × the
-                        // constant-fullbright sentinel row 63.
-                        None => (white_uv, [63.0, 63.0, 63.0, 63.0]),
-                    };
+                    let (lmu, rows) =
+                        f.lightmap_sample(v, lm, lm_atlas.as_ref(), lighting_bytes.len());
                     let p = &f.positions[v];
                     for a in 0..3 {
                         gmin[a] = gmin[a].min(p[a]);
@@ -609,18 +630,7 @@ fn world_visual_from_bytes(
             for v in 0..f.positions.len() {
                 let u = (f.s[v] / tw) as f32;
                 let vv = (f.t[v] / th) as f32;
-                let (lmu, rows) = match lm {
-                    Some(l) => (
-                        lightmap::lm_uv(l, lm_atlas.as_ref().unwrap(), f.s[v], f.t[v]),
-                        [
-                            l.styles[0] as f32,
-                            l.styles[1] as f32,
-                            l.styles[2] as f32,
-                            l.styles[3] as f32,
-                        ],
-                    ),
-                    None => (white_uv, [63.0, 63.0, 63.0, 63.0]),
-                };
+                let (lmu, rows) = f.lightmap_sample(v, lm, lm_atlas.as_ref(), lighting_bytes.len());
                 let p = &f.positions[v];
                 for a in 0..3 {
                     gmin[a] = gmin[a].min(p[a]);
@@ -725,43 +735,20 @@ fn world_visual_from_bytes(
     })
 }
 
-/// Decode the pixels of one miptex directory entry: embedded data straight
-/// from the BSP lump, else the wads — animated chains (`name<N>`) resolve
-/// to the chain's FIRST frame (see [`first_frame_name`]). `None` =
-/// unresolvable.
+/// Resolve exactly the miptex selected by the face. GoldSrc marks animation
+/// with a prefix, not a numeric suffix: WALL01 and WALL02 are distinct assets.
 fn resolve_entry_pixels(
     entry: &MiptexEntry,
     tex_lump: &[u8],
     wads: &[wad::WadFile],
-    in_wads: &dyn Fn(&str) -> bool,
 ) -> Option<wad::WadTexture> {
-    let frame = first_frame_name(&entry.name, in_wads);
-    let palette = wads.first().and_then(|w| w.fallback_palette.clone());
     match entry.embedded_ofs {
-        Some(ofs) => wad::decode_bsp_miptex(tex_lump, ofs, palette.as_ref()).ok(),
-        None => wads.iter().find_map(|w| w.get(&frame).cloned()),
-    }
-}
-
-/// Walk the GoldSrc animated-texture chain (`name<N>` → lowest sibling
-/// frame): the BSP stores every frame as its own miptex entry; frames of a
-/// chain resolve to the chain's FIRST frame's texture.
-pub(crate) fn first_frame_name(name: &str, exists: &dyn Fn(&str) -> bool) -> String {
-    let trailing_digit = name.as_bytes().last().is_some_and(|&b| b.is_ascii_digit());
-    if !trailing_digit {
-        return name.to_owned();
-    }
-    let mut s = name.to_owned();
-    while s.as_bytes().last().copied().unwrap_or(b'0') > b'0' {
-        let last = s.len() - 1;
-        let prev = (s.as_bytes()[last] - 1) as char;
-        let cand = format!("{}{}", &s[..last], prev);
-        if !exists(&cand) {
-            break;
+        Some(ofs) => {
+            let palette = wads.first().and_then(|w| w.fallback_palette.as_ref());
+            wad::decode_bsp_miptex(tex_lump, ofs, palette).ok()
         }
-        s = cand;
+        None => wads.iter().find_map(|w| w.get(&entry.name)).cloned(),
     }
-    s
 }
 
 /// Lightmap stage part 1: extents → block-size reconciliation → per-face
@@ -874,7 +861,7 @@ pub(crate) fn measure_lightmaps<'a>(
     let mut unreconciled = 0u32;
     for (i, f) in walk.iter().enumerate() {
         let nst = style_count(&f.styles);
-        let (Some(ext), true) = (extents[i].take(), nst > 0) else {
+        let (Some(ext), true) = (extents[i].take(), nst > 0 && f.lightofs >= 0) else {
             slots.push(None);
             continue;
         };
@@ -955,6 +942,40 @@ fn build_lightmaps<'a>(
     (slots, atlas)
 }
 
+#[cfg(test)]
+#[test]
+fn stripped_bake_is_black_but_special_and_unlit_faces_stay_white() {
+    let mut face = walk_face_stub(1);
+    face.styles = [255; 4];
+    let data = [1, 2, 3];
+    for deluxe in [None, Some(&data[..])] {
+        let (_, atlas) = build_lightmaps(&[], &data, deluxe);
+        let atlas = atlas.unwrap();
+        let sample = |f: &WalkFace, expected: u8| {
+            let ([u, v], _) = f.lightmap_sample(0, None, Some(&atlas), data.len());
+            let x = (u * atlas.uv_width as f32) as usize;
+            let y = (v * atlas.height as f32) as usize;
+            for band in 0..4 {
+                let row = y + band * atlas.slot_h as usize;
+                let offset = (row * atlas.width as usize + x) * 4;
+                assert_eq!(&atlas.pixels[offset..offset + 3], &[expected; 3]);
+            }
+        };
+        face.tex_special = false;
+        face.lightofs = -1;
+        sample(&face, 255);
+        face.lightofs = 0;
+        sample(&face, 0);
+        face.lightofs = data.len() as i32;
+        sample(&face, 0);
+        face.tex_special = true;
+        sample(&face, 255);
+    }
+    face.tex_special = false;
+    let (_, atlas) = build_lightmaps(&[face], &[], None);
+    assert!(atlas.is_none(), "no lighting lump uses the white material");
+}
+
 /// Number of leading style slots carrying data (255 = unused).
 fn style_count(styles: &[u8; 4]) -> usize {
     styles.iter().take_while(|&&s| s != 255).count()
@@ -993,7 +1014,7 @@ fn pot_bucket(t: &mut wad::WadTexture) {
 }
 
 /// Serve one group texture as `bsp://…#tex:<name>` (case-insensitive miptex
-/// lookup, animated chains → first frame). Unresolvable names serve a 1×1
+/// lookup). Unresolvable names serve a 1×1
 /// white texture — fallback TexGroups are named `<name>:missing`, and the
 /// loader cannot (and need not) tell those apart from any other unknown name.
 pub(crate) fn texture_rgba(bsp_path: &Path, name: &str) -> Result<RgbaImage, String> {
@@ -1005,8 +1026,7 @@ pub(crate) fn texture_rgba(bsp_path: &Path, name: &str) -> Result<RgbaImage, Str
         .into_iter()
         .flatten()
         .find(|e| e.name.eq_ignore_ascii_case(name));
-    let in_wads = |n: &str| wads.iter().any(|w| w.get(n).is_some());
-    let tex = entry.and_then(|e| resolve_entry_pixels(&e, tex_lump, &wads, &in_wads));
+    let tex = entry.and_then(|e| resolve_entry_pixels(&e, tex_lump, &wads));
     Ok(match tex {
         Some(mut t) if t.width != 0 && t.height != 0 => {
             pot_bucket(&mut t);

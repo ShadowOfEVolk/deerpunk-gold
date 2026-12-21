@@ -464,9 +464,6 @@ dependencies = [
 [[package]]
 name = "deerpunk-engine-network"
 version = "0.1.0"
-dependencies = [
- "socket2",
-]
 
 [[package]]
 name = "deerpunk-engine-resource"
