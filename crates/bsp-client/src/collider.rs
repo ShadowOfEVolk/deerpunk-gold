@@ -1,24 +1,22 @@
 //! Client-side static map collider: GoldSrc brush convex volumes → engine
-//! `PhysCollider` components on the map entities (the worldspawn and every
-//! `BspModel{index>0}` brush entity), not a separate collider entity.
+//! `PhysCollider` components on worldspawn and collision-enabled brushes.
+//! A visible BSP model alone does not imply a solid body.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use deerpunk_engine_sdk::client_world::ClientWorldApi;
 use deerpunk_engine_sdk::engine::components::TransformComponent;
+use deerpunk_engine_sdk::engine::physics::RigidBody;
 use deerpunk_engine_sdk::engine::physics::{
     abi::{Collider, BODY_TYPE_KINEMATIC},
     categories, PhysCollider,
 };
-use deerpunk_engine_sdk::engine::physics::RigidBody;
 use deerpunk_engine_sdk::physics::ColliderPart;
 use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
 use glam::Vec3;
 use gold_bsp_common::components::BspModel;
-use gold_bsp_common::{
-    generate_shapes, map_brush_convexes_by_model, BrushBody,
-};
+use gold_bsp_common::{generate_shapes, map_brush_convexes_by_model, BrushBody};
 
 /// One BSP model's registered shape handles + parts descriptors, shared by
 /// every static entity of that model (worldspawn = key `0`); built once per
@@ -111,8 +109,8 @@ fn attach_brush_collider(
 /// Client-side static map collider ensure: parse the map's hull-0 convex
 /// volumes grouped per BSP model once (one file read), attach a `PhysCollider`
 /// built from model 0's volumes to the worldspawn entity once it is known, and
-/// attach a collider from its submodel's volumes to every `BspModel{index>0}`
-/// entity lacking one. Runs per frame next to the visual build; the parse is
+/// attach a collider to submodels with the game's collision marker `M`.
+/// Runs per frame next to the visual build; the parse is
 /// gated by one attempt per map (`tried`).
 ///
 /// Runs after every scene flush: the caller ([`release_map_colliders`]) has
@@ -122,12 +120,12 @@ fn attach_brush_collider(
 /// leaves no shape registered; the one attempt is still spent.
 /// `brush_category` runs once per attached submodel, not on every query.
 /// Worldspawn always uses `TERRAIN`.
-pub fn ensure_map_colliders(
+pub fn ensure_map_colliders<M: Component + Copy>(
     api: &EngineApi,
     state: &mut MapColliderState,
     worldspawn_entity: Option<EntityId>,
     bsp_path: &Path,
-    brush_category: impl Fn(EntityId) -> u32,
+    brush_category: impl Fn(M) -> u32,
 ) {
     if state.models.is_none() {
         if state.tried {
@@ -150,16 +148,16 @@ pub fn ensure_map_colliders(
         let degenerate = by_model.values().all(|volumes| volumes.is_empty());
         let mut models = HashMap::with_capacity(by_model.len());
         if degenerate {
-                match generate_shapes(api, &[], bsp_path) {
-                    Some(shapes) => {
-                        models.insert(
-                            0,
-                            ModelShapes {
-                                shapes: shapes.shapes,
-                                parts: shapes.parts,
-                            },
-                        );
-                    }
+            match generate_shapes(api, &[], bsp_path) {
+                Some(shapes) => {
+                    models.insert(
+                        0,
+                        ModelShapes {
+                            shapes: shapes.shapes,
+                            parts: shapes.parts,
+                        },
+                    );
+                }
                 None => return,
             }
         } else {
@@ -216,22 +214,14 @@ pub fn ensure_map_colliders(
     // Brush entities: attach a collider to those lacking one.
     let world = &api.client_world;
     let bsp_model_id = BspModel::index();
-    let indexed: Vec<(EntityId, u32)> = world
-        .query(&[bsp_model_id], &[])
-        .into_iter()
-        .filter_map(|e| {
-            world
-                .get::<BspModel>(e, bsp_model_id)
-                .filter(|b| b.index > 0)
-                .map(|b| (e, b.index))
-        })
-        .collect();
+    let marker_id = M::index();
+    let indexed = world.query(&[bsp_model_id, marker_id], &[]);
 
     // Stream-out/destroy: an entity gone from the query had its static body
     // die with it (flecs cascades); release its parts handle. The shared shape
     // handles survive until release.
     if !state.entities.is_empty() {
-        let alive: HashSet<EntityId> = indexed.iter().map(|(e, _)| *e).collect();
+        let alive: HashSet<EntityId> = indexed.iter().copied().collect();
         state.entities.retain(|entity, collider| {
             if alive.contains(entity) {
                 return true;
@@ -241,7 +231,7 @@ pub fn ensure_map_colliders(
         });
     }
 
-    for (entity, index) in indexed {
+    for entity in indexed {
         if state.entities.contains_key(&entity) {
             continue;
         }
@@ -250,7 +240,16 @@ pub fn ensure_map_colliders(
         if world.has(entity, PhysCollider::index()) {
             continue;
         }
-        let Some(model) = state.models.as_ref().and_then(|m| m.get(&index)) else {
+        let Some(brush) = world.get::<BspModel>(entity, bsp_model_id) else {
+            continue;
+        };
+        if brush.index == 0 {
+            continue;
+        }
+        let Some(model) = state.models.as_ref().and_then(|m| m.get(&brush.index)) else {
+            continue;
+        };
+        let Some(marker) = world.get::<M>(entity, marker_id) else {
             continue;
         };
         let body = if world
@@ -262,7 +261,12 @@ pub fn ensure_map_colliders(
             BrushBody::Static
         };
         if let Some(parts) = attach_brush_collider(
-            api, world, entity, &model.parts, body, brush_category(entity),
+            api,
+            world,
+            entity,
+            &model.parts,
+            body,
+            brush_category(marker),
         ) {
             state.entities.insert(entity, parts);
         }

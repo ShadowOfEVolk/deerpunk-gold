@@ -10,8 +10,8 @@
 //!    boundary-exact values enough to change `floor`/`ceil` results.
 //! 2. The compiler's f64 texture coordinates can fall an epsilon on either
 //!    side of a 16-unit boundary while the BSP only stores f32-rounded
-//!    vertices, so a few faces project one texel more than the block the
-//!    compiler actually wrote. The exact block size is recovered from the
+//!    vertices, so each of the four edges can add a spurious luxel.
+//!    The exact block size is recovered from the
 //!    gap to the next lit face's `lightofs` (the lump is packed face-by-face
 //!    in face order) and the tile is shrunk to match.
 //!
@@ -127,11 +127,6 @@ pub fn calc_extents(s: &[f64], t: &[f64]) -> Option<LmExtents> {
     })
 }
 
-/// Distance of a texel coordinate to the nearest 16-unit boundary.
-fn boundary_dist(v: f64) -> f64 {
-    (v / LM_SCALE - (v / LM_SCALE).round()).abs() * LM_SCALE
-}
-
 /// The lighting lump is packed face-by-face in face order, so the gap to
 /// the next lit face's `lightofs` yields this face's exact block size.
 /// Shrink the projected tile to the measured texel count when f32 vertex
@@ -144,44 +139,42 @@ pub fn reconcile(ext: &mut LmExtents, texels_per_style: u64) -> bool {
     if w * h == texels_per_style {
         return true;
     }
-    // Our projection can only overshoot the compiler's tile (the BSP
-    // stores f32-rounded vertices), so only shrink.
-    let mut best: Option<(u64, u64, f64, [bool; 2])> = None;
-    for &(ds, dt) in &[(1u64, 0u64), (0, 1), (1, 1)] {
-        let (nw, nh) = (w - ds, h - dt);
-        if nw < 1 || nh < 1 || nw * nh != texels_per_style {
-            continue;
-        }
-        // Which end was dropped per axis: the one sitting (almost) exactly
-        // on a 16-unit boundary — that is where the compiler's f64 value
-        // and our f32-rounded one disagreed.
-        let mut min_dropped = [false; 2];
-        let mut score = 0f64;
-        if ds == 1 {
-            let dmin = boundary_dist(ext.min_coord[0]);
-            let dmax = boundary_dist(ext.max_coord[0]);
-            min_dropped[0] = dmin <= dmax;
-            score += dmin.min(dmax);
-        }
-        if dt == 1 {
-            let dmin = boundary_dist(ext.min_coord[1]);
-            let dmax = boundary_dist(ext.max_coord[1]);
-            min_dropped[1] = dmin <= dmax;
-            score += dmin.min(dmax);
-        }
-        if best.map_or(true, |b| score < b.2) {
-            best = Some((ds, dt, score, min_dropped));
+    // Each bound can round out independently. Score the distance to the
+    // *inward* grid line: an exact outer boundary is not a rounding error.
+    let mut best = None;
+    let mut best_error = f64::INFINITY;
+    for ds in 0..w.min(3) {
+        for dt in 0..h.min(3) {
+            if (w - ds) * (h - dt) != texels_per_style {
+                continue;
+            }
+            let mut trim_min = [false; 2];
+            let mut error = 0.0;
+            for (axis, trim) in [ds, dt].into_iter().enumerate() {
+                if trim == 0 {
+                    continue;
+                }
+                let lo = (ext.bmins[axis] + 1) as f64 * LM_SCALE - ext.min_coord[axis];
+                let hi = ext.max_coord[axis] - (ext.bmaxs[axis] - 1) as f64 * LM_SCALE;
+                trim_min[axis] = trim == 2 || lo <= hi;
+                error += if trim == 2 { lo + hi } else { lo.min(hi) };
+            }
+            if error < best_error {
+                best_error = error;
+                best = Some(([ds, dt], trim_min));
+            }
         }
     }
-    let Some((ds, dt, _, min_dropped)) = best else {
+    let Some(([ds, dt], trim_min)) = best else {
         return false;
     };
-    ext.width = (w - ds) as u32;
-    ext.height = (h - dt) as u32;
-    for axis in 0..2 {
-        if (axis == 0 && ds == 1 || axis == 1 && dt == 1) && min_dropped[axis] {
-            ext.texturemins[axis] += 16;
-        }
+    ext.width -= ds as u32;
+    ext.height -= dt as u32;
+    for (axis, trim) in [ds, dt].into_iter().enumerate() {
+        let lo = i64::from(trim_min[axis]);
+        ext.bmins[axis] += lo;
+        ext.bmaxs[axis] -= trim as i64 - lo;
+        ext.texturemins[axis] = ext.bmins[axis] * LM_SCALE as i64;
     }
     true
 }
@@ -657,9 +650,8 @@ mod tests {
     #[test]
     fn reconcile_shrinks_max_side_keeping_origin() {
         // Projection says 3 wide but the compiler wrote 2x2 (4 texels);
-        // the unstable end is the max side (sits exactly on a boundary).
-        let mut e = calc_extents(&[-145.0, -144.0], &[16.0, 26.0]).unwrap();
-        e.width = 3;
+        // the max side rounded just beyond a grid line.
+        let mut e = calc_extents(&[-160.0, -143.999999], &[16.0, 26.0]).unwrap();
         assert!(reconcile(&mut e, 4));
         assert_eq!((e.width, e.height), (2, 2));
         assert_eq!(e.texturemins, [-160, 16], "max-side drop keeps origin");
@@ -667,15 +659,28 @@ mod tests {
 
     #[test]
     fn reconcile_min_side_shifts_origin() {
-        // Min coordinate dead on a boundary, max far from one → the
-        // dropped column is the min side and the origin moves one luxel.
-        let mut e = calc_extents(&[-145.0, -144.0], &[16.0, 26.0]).unwrap();
-        e.min_coord[0] = -160.0;
-        e.max_coord[0] = -141.37;
-        e.width = 3;
+        let mut e = calc_extents(&[-144.000001, -128.0], &[16.0, 26.0]).unwrap();
         assert!(reconcile(&mut e, 4));
         assert_eq!((e.width, e.height), (2, 2));
         assert_eq!(e.texturemins[0], -144, "min-side drop shifts origin +16");
+    }
+
+    #[test]
+    fn opposite_edges_round_out_without_reading_the_next_lightstyle() {
+        let mut e = calc_extents(&[1920.00007, 2048.00007], &[-768.000001, -511.999999]).unwrap();
+        assert_eq!((e.width, e.height), (10, 19));
+        assert!(reconcile(&mut e, 153));
+        assert_eq!((e.width, e.height), (9, 17));
+        assert_eq!(e.texturemins, [1920, -768]);
+        assert_eq!(e.bmaxs, [128, -32]);
+    }
+
+    #[test]
+    fn reconcile_can_trim_all_four_edges() {
+        let mut e = calc_extents(&[-0.00001, 32.00001], &[-16.00001, 16.00001]).unwrap();
+        assert!(reconcile(&mut e, 9));
+        assert_eq!((e.width, e.height), (3, 3));
+        assert_eq!(e.texturemins, [0, -16]);
     }
 
     #[test]

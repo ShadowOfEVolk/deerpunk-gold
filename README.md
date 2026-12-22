@@ -66,7 +66,11 @@ let model    = gold_mdl_common::load(&mdl_path)?;
 // client conversion — the game decides when each step runs
 let mut build = gold_bsp_client::BspBuild::new(visual, styles);
 let ok = gold_bsp_client::upload_world(api, &mut build, &mut pvs, &mut brush_groups, slab_batch, "map");
-gold_bsp_client::ensure_map_colliders(api, &mut colliders, Some(worldspawn_entity), &bsp_path);
+// Use the same solid-brush marker as the server, not every visible BSP model.
+gold_bsp_client::ensure_map_colliders(
+    api, &mut colliders, Some(worldspawn_entity), &bsp_path,
+    |marker: MyBrushCollider| marker.category,
+);
 gold_spr_client::ensure(api, &mut sprite_state);
 gold_mdl_client::ensure_entity(api, &mut anims, &mut light, &mut uploaded, e, path, body, skin, fp_hide, player_frame);
 ```
