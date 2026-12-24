@@ -1231,8 +1231,58 @@ struct ModelAnim {
     /// Model visual (ONE per model: all bodygroups in one mesh, groups as
     /// index ranges, masks per (body, skin)). `None` = not built yet; empty
     /// tables = poisoned (build failed).
-    visual: Option<StudioVisual>,
+    visual: Option<SkinnedVisual>,
     refs: usize,
+}
+
+struct SkinnedVisual {
+    base: StudioVisual,
+    /// Resolved embedded texture per group (after skin-family remapping).
+    group_textures: Vec<usize>,
+}
+
+impl SkinnedVisual {
+    fn groups_with_overrides(
+        &self,
+        overrides: &[(usize, MaterialHandle)],
+    ) -> Option<Box<[MeshGroup]>> {
+        if overrides.is_empty() {
+            return None;
+        }
+        let base = self.base.tables[0].as_slice();
+        let mut replacements = self
+            .group_textures
+            .iter()
+            .zip(base)
+            .enumerate()
+            .filter_map(|(i, (&tex_i, group))| {
+                let &(_, material) = overrides.iter().find(|(index, _)| *index == tex_i)?;
+                (material != group.material).then_some((i, material))
+            });
+
+        // No matching changes: use the model's original table directly.
+        let (i, material) = replacements.next()?;
+        let mut groups: Box<[MeshGroup]> = base.into();
+        groups[i].material = material;
+        for (i, material) in replacements {
+            groups[i].material = material;
+        }
+        Some(groups)
+    }
+
+    fn multimesh_value(
+        &mut self,
+        body: u32,
+        skin: u32,
+        fp_hide: bool,
+        override_groups: Option<&[MeshGroup]>,
+    ) -> MultiMesh3D {
+        let mut value = self.base.multimesh_value(0, body, skin, fp_hide);
+        if let Some(groups) = override_groups {
+            value.groups = groups.as_ptr();
+        }
+        value
+    }
 }
 
 /// Model cache key: path + rig-normalization flag. The bake changes the
@@ -1251,6 +1301,9 @@ struct AnimEntry {
     skin: u32,
     /// Mask without the `hands`/`head` bodyparts (LocalPlayer, first person).
     fp_hide: bool,
+    overrides: Vec<(usize, MaterialHandle)>,
+    /// Immutable while the carrier or its mirror child points here.
+    override_groups: Option<Box<[MeshGroup]>>,
     /// Optional second view draws only the parts suppressed by the first-person mask.
     extra_view: Option<(EntityId, Box<[u64]>)>,
     /// Last written `StudioAnim.sequence` value.
@@ -1339,8 +1392,9 @@ impl AnimState {
             let Some(visual) = self.models.get_mut(&entry.key).and_then(|m| m.visual.as_mut()) else {
                 return;
             };
-            let mut full = visual.multimesh_value(0, entry.body, entry.skin, false);
-            let visible = visual.multimesh_value(0, entry.body, entry.skin, true);
+            let groups = entry.override_groups.as_deref();
+            let mut full = visual.multimesh_value(entry.body, entry.skin, false, groups);
+            let visible = visual.multimesh_value(entry.body, entry.skin, true, groups);
             // SAFETY: both rows are owned by this live visual, with matching group order.
             let (all, first) = unsafe { (full.mask_words_slice(), visible.mask_words_slice()) };
             let extra: Box<[u64]> = all.iter().zip(first).map(|(a, b)| a & !b).collect();
@@ -1580,8 +1634,15 @@ impl AnimState {
 /// player_frame } + StudioAnim; `fp_hide` — the mask without `hands`/`head`
 /// for LocalPlayer). Idempotent: resources are built once; a model/
 /// normalization-flag change rebuilds, a (body, skin, fp_hide) change is one
-/// mask on the same mesh/groups (the engine's mask-only fast path). `false` —
-/// the model could not be prepared (the caller stays on the static path).
+/// mask on the same mesh/groups (the engine's mask-only fast path).
+///
+/// `overrides` is a complete set of material replacements keyed by resolved
+/// embedded texture index (after skin-family remapping), not mesh skinref.
+/// Unmatched indices are ignored; if an index repeats, the first wins.
+/// Pass `&[]` for the original materials. The caller owns the handles and
+/// must keep them valid while bound, with shaders matching the skinned layout.
+///
+/// `false` — the model could not be prepared (the caller stays on the static path).
 #[allow(clippy::too_many_arguments)]
 pub fn ensure_entity(
     api: &EngineApi,
@@ -1594,6 +1655,7 @@ pub fn ensure_entity(
     skin: u32,
     fp_hide: bool,
     player_frame: bool,
+    overrides: &[(usize, MaterialHandle)],
 ) -> bool {
     let w = &api.client_world;
     let mm_id = MultiMesh3D::index();
@@ -1605,25 +1667,53 @@ pub fn ensure_entity(
     // Baked probe light at the entity position, already packed by the caller
     // (Light Grid first, BSP probe fallback) for `MeshUniform.material_data.y`
     // on the multimesh carrier rows — so the grid sample never double-applies.
-    let key: ModelKey = (path.to_owned(), player_frame);
     if let Some(entry) = anim.entries.get_mut(&e) {
-        if entry.key == key {
-            // Same model (and same normalization variant): a variant or FP
-            // mask change is one mask (mesh/groups the same, the bone palette
-            // lives on the entity and is not recreated).
-            if entry.body != body || entry.skin != skin || entry.fp_hide != fp_hide {
-                entry.remove_extra_view(api);
-                let Some(model) = anim.models.get_mut(&key) else {
-                    return false;
-                };
-                let Some(visual) = model.visual.as_mut() else {
-                    return false;
-                };
-                w.set(e, mm_id, visual.multimesh_value(0, body, skin, fp_hide));
-                entry.body = body;
-                entry.skin = skin;
-                entry.fp_hide = fp_hide;
+        if entry.key.0 == path && entry.key.1 == player_frame {
+            let mask_changed = entry.body != body || entry.skin != skin || entry.fp_hide != fp_hide;
+            let overrides_changed = entry.overrides.as_slice() != overrides;
+            if !mask_changed && !overrides_changed {
+                return true;
             }
+            let Some(visual) = anim.models.get_mut(&entry.key).and_then(|m| m.visual.as_mut()) else {
+                return false;
+            };
+            let new_groups = if overrides_changed {
+                visual.groups_with_overrides(overrides)
+            } else {
+                None
+            };
+            let groups = if overrides_changed {
+                new_groups.as_deref()
+            } else {
+                entry.override_groups.as_deref()
+            };
+            let table_changed =
+                overrides_changed && (groups.is_some() || entry.override_groups.is_some());
+            if mask_changed || table_changed {
+                let mut value = visual.multimesh_value(body, skin, fp_hide, groups);
+                if mask_changed {
+                    entry.remove_extra_view(api);
+                } else if let Some(current) = w.get::<MultiMesh3D>(e, mm_id) {
+                    value.layer_mask = current.layer_mask;
+                }
+                w.set(e, mm_id, value);
+                if let Some((child, _)) = &entry.extra_view {
+                    if let Some(mut extra) = w.get::<MultiMesh3D>(*child, mm_id) {
+                        extra.groups = value.groups;
+                        w.set(*child, mm_id, extra);
+                    }
+                }
+            }
+            if overrides_changed {
+                // Release the old table only after both components have stopped
+                // borrowing it. The renderer detects replacements by pointer.
+                entry.override_groups = new_groups;
+                entry.overrides.clear();
+                entry.overrides.extend_from_slice(overrides);
+            }
+            entry.body = body;
+            entry.skin = skin;
+            entry.fp_hide = fp_hide;
             return true;
         }
         // Model (or player_frame variant) changed — rebuild (different
@@ -1643,62 +1733,48 @@ pub fn ensure_entity(
             Err(err) => {
                 log::error!("[gold-mdl] studio anim '{path}': skinned visual: {err}");
                 // Poison — do not rebuild every frame.
-                model.visual = Some(StudioVisual::poisoned());
+                model.visual = Some(SkinnedVisual {
+                    base: StudioVisual::poisoned(),
+                    group_textures: Vec::new(),
+                });
                 return false;
             }
         }
     }
-    // Copy the small data out of the model and leave the mut borrow of
-    // anim.models: it is needed again below (refs += 1).
-    let (joints, skeleton, bind, clip_handles) = {
-        let Some(visual) = model.visual.as_ref() else {
-            unreachable!("built above");
-        };
-        if visual.tables.is_empty() {
-            return false; // poisoned visual
-        }
-        (
-            model.joints as u32,
-            model.skeleton,
-            model.bind,
-            model.clips.iter().map(|&(c, _)| c).collect::<Vec<u32>>(),
-        )
+    let Some(visual) = model.visual.as_mut() else {
+        unreachable!("built above");
     };
-    let bone_buffer = api.bone_buffer.alloc(joints);
+    if visual.base.is_poisoned() {
+        return false;
+    }
+    let bone_buffer = api.bone_buffer.alloc(model.joints as u32);
     if bone_buffer == 0 {
         log::error!("[gold-mdl] studio anim '{path}': bone buffer alloc failed");
         return false;
     }
-    let player = AnimationPlayer::new(skeleton, bind, &clip_handles);
-    {
-        let model = anim.models.get_mut(&key).expect("model cached above");
-        let Some(visual) = model.visual.as_mut() else {
-            unreachable!("built above");
-        };
-        // The visual is directly on the entity, there are no children:
-        // `SkinnedMesh3D` — the skinning marker with the bone palette (the
-        // engine animation tick writes it through `AnimationPlayer +
-        // SkinnedMesh3D` on the same entity; geometry is the `MultiMesh3D`
-        // itself), `AnimationPlayer`, the packed aux and the `MultiMesh3D`
-        // (mask of the selected (body, skin); for LocalPlayer — the variant
-        // without `hands`/`head`).
-        w.set(e, skinned_mesh_id, SkinnedMesh3D::new(bone_buffer));
-        w.set(e, anim_player_id, player);
-        if mesh_aux_id != 0 {
-            w.set(e, mesh_aux_id, MeshUniformAux { value: aux });
-        }
-        w.set(e, mm_id, visual.multimesh_value(0, body, skin, fp_hide));
+    let clip_handles: Vec<u32> = model.clips.iter().map(|&(c, _)| c).collect();
+    let player = AnimationPlayer::new(model.skeleton, model.bind, &clip_handles);
+    let override_groups = visual.groups_with_overrides(overrides);
+    let value = visual.multimesh_value(body, skin, fp_hide, override_groups.as_deref());
+
+    // The engine ticks the animation player and palette on the carrier.
+    w.set(e, skinned_mesh_id, SkinnedMesh3D::new(bone_buffer));
+    w.set(e, anim_player_id, player);
+    if mesh_aux_id != 0 {
+        w.set(e, mesh_aux_id, MeshUniformAux { value: aux });
     }
-    let model = anim.models.get_mut(&key).expect("model cached above");
+    w.set(e, mm_id, value);
     model.refs += 1;
     anim.entries.insert(
         e,
         AnimEntry {
-            key,
+            key: (path.to_owned(), player_frame),
             bone_buffer,
             body,
             skin,
             fp_hide,
+            overrides: overrides.to_vec(),
+            override_groups,
             extra_view: None,
             last_sequence: None,
         },
@@ -2277,7 +2353,7 @@ fn build_model_visual(
     path: &str,
     mdl: &MdlAnim,
     player_frame: bool,
-) -> Result<StudioVisual, String> {
+) -> Result<SkinnedVisual, String> {
     if mdl.skins.is_empty() {
         return Err("empty skin table".into());
     }
@@ -2301,6 +2377,7 @@ fn build_model_visual(
     let mut group_keys: Vec<(usize, u32, u32, bool)> = Vec::new();
     let mut bodyparts_meta: Vec<(u32, u32)> = Vec::new();
     let mut groups: Vec<MeshGroup> = Vec::new();
+    let mut group_textures = Vec::new();
     // Conservative box of the whole model (see the doc) — shared by all groups.
     let mut mmin = [f32::INFINITY; 3];
     let mut mmax = [f32::NEG_INFINITY; 3];
@@ -2440,6 +2517,7 @@ fn build_model_visual(
                             bounds_max: [0.0; 3],
                         });
                         group_keys.push((bi, mi as u32, family as u32, fp_hide));
+                        group_textures.push(tex_i);
                     }
                 }
             }
@@ -2480,14 +2558,17 @@ fn build_model_visual(
     if mesh == MeshHandle::INVALID {
         return Err("mesh upload failed".into());
     }
-    Ok(StudioVisual {
-        mesh,
-        tables: vec![groups],
-        masks: HashMap::new(),
-        masks_fp_hidden: HashMap::new(),
-        group_keys,
-        bodyparts: bodyparts_meta,
-        families: mdl.skins.len(),
+    Ok(SkinnedVisual {
+        base: StudioVisual {
+            mesh,
+            tables: vec![groups],
+            masks: HashMap::new(),
+            masks_fp_hidden: HashMap::new(),
+            group_keys,
+            bodyparts: bodyparts_meta,
+            families: mdl.skins.len(),
+        },
+        group_textures,
     })
 }
 
@@ -2519,6 +2600,87 @@ fn upper_body_mask(bones: &[MdlBone]) -> Option<[u64; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn material_override_visual() -> SkinnedVisual {
+        SkinnedVisual {
+            base: StudioVisual {
+                mesh: MeshHandle(1),
+                tables: vec![(0..6)
+                    .map(|i| MeshGroup {
+                        first_index: i * 3,
+                        index_count: 3,
+                        material: MaterialHandle(10 + i),
+                        bounds_min: [-1.0; 3],
+                        bounds_max: [1.0; 3],
+                        vertex_offset: 0,
+                    })
+                    .collect()],
+                masks: HashMap::new(),
+                masks_fp_hidden: HashMap::new(),
+                group_keys: vec![
+                    (0, 0, 0, false),
+                    (0, 0, 1, false),
+                    (1, 0, 0, true),
+                    (1, 0, 1, true),
+                    (0, 1, 0, false),
+                    (0, 1, 1, false),
+                ],
+                bodyparts: vec![(1, 2), (1, 1)],
+                families: 2,
+            },
+            group_textures: vec![7, 2, 2, 7, 7, 2],
+        }
+    }
+
+    #[test]
+    fn animated_material_overrides_follow_resolved_textures() {
+        let visual = material_override_visual();
+        assert!(visual.groups_with_overrides(&[]).is_none());
+        assert!(visual
+            .groups_with_overrides(&[(1, MaterialHandle(90))])
+            .is_none());
+
+        let groups = visual
+            .groups_with_overrides(&[(2, MaterialHandle(91)), (2, MaterialHandle(92))])
+            .unwrap();
+        let base = &visual.base.tables[0];
+        assert_eq!(groups.len(), base.len());
+        for (i, (&group, &original)) in groups.iter().zip(base).enumerate() {
+            let expected = match i {
+                1 | 2 | 5 => MeshGroup {
+                    material: MaterialHandle(91),
+                    ..original
+                },
+                _ => original,
+            };
+            assert_eq!(group, expected);
+        }
+        assert_eq!(base[2].material, MaterialHandle(12));
+    }
+
+    #[test]
+    fn animated_material_overrides_keep_body_skin_and_fp_masks() {
+        let mut visual = material_override_visual();
+        let groups = visual.groups_with_overrides(&[(2, MaterialHandle(91))]);
+        let full = visual.multimesh_value(0, 0, false, groups.as_deref());
+        let first_person = visual.multimesh_value(0, 0, true, groups.as_deref());
+        let other_family_and_body = visual.multimesh_value(1, 1, true, groups.as_deref());
+        assert_eq!(full.groups, first_person.groups);
+        assert_eq!(full.groups, other_family_and_body.groups);
+        assert_eq!(full.mask[0] & !first_person.mask[0], 1 << 2);
+        assert_eq!(first_person.mask[0], 1 << 0);
+        assert_eq!(other_family_and_body.mask[0], 1 << 5);
+
+        let changed = visual.groups_with_overrides(&[(2, MaterialHandle(92))]);
+        let changed_value = visual.multimesh_value(0, 0, true, changed.as_deref());
+        let original = visual.multimesh_value(0, 0, true, None);
+        assert_ne!(changed_value.groups, first_person.groups);
+        assert_eq!(original.groups, visual.base.tables[0].as_ptr());
+        assert_eq!(changed_value.mesh, first_person.mesh);
+        assert_eq!(original.mesh, first_person.mesh);
+        assert_eq!(changed_value.mask, first_person.mask);
+        assert_eq!(original.mask, first_person.mask);
+    }
 
     /// The gamedir root for tests needing real `.mdl` assets; `None` skips.
     fn gamedir() -> Option<std::path::PathBuf> {
@@ -2839,14 +3001,16 @@ mod tests {
         let Some((mdl, _)) = nikita_mdl() else {
             return;
         };
-        let names: Vec<&str> = mdl.bodyparts.iter().map(|bp| bp.name.as_str()).collect();
-        assert_eq!(names, ["body", "legs", "hands", "head"]);
-        let hidden: Vec<&str> = names
-            .iter()
-            .copied()
-            .filter(|n| is_fp_hidden_part(n))
-            .collect();
-        assert_eq!(hidden, ["hands", "head"]);
+        // Multiple clothing groups may share the same visibility role.
+        for role in ["body", "legs", "hands", "head"] {
+            assert!(mdl.bodyparts.iter().any(|part| part.name == role));
+        }
+        for part in &mdl.bodyparts {
+            assert_eq!(
+                is_fp_hidden_part(&part.name),
+                matches!(part.name.as_str(), "hands" | "head")
+            );
+        }
         assert!(is_fp_hidden_part("HEAD"), "case-insensitive");
         assert!(!is_fp_hidden_part("body") && !is_fp_hidden_part("legs"));
     }

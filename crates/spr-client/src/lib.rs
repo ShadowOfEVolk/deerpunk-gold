@@ -31,6 +31,11 @@ pub struct GoldSpriteState {
 }
 
 impl GoldSpriteState {
+    /// Drawable entity for a native-sized sprite, if its frame has been materialized.
+    pub fn native_draw_entity(&self, entity: EntityId) -> Option<EntityId> {
+        self.children.get(&entity).copied()
+    }
+
     /// Number of frames, or zero if the model is empty, unreadable or invalid.
     pub fn frame_count(&mut self, model: &str) -> u32 {
         self.metadata(model).map_or(0, |header| header.frame_count)
@@ -142,11 +147,10 @@ impl GoldSpriteState {
         let material = if let Some(&handle) = self.materials.get(name).and_then(|frames| frames.get(&frame)) {
             handle
         } else {
-            let additive = self.metadata(name).is_some_and(|header| header.additive);
-            let shader = if additive {
-                "internal://shaders/sprite3d_additive.wgsl"
-            } else {
-                "internal://shaders/sprite3d.wgsl"
+            let shader = match self.metadata(name) {
+                Some(header) if header.additive => "internal://shaders/sprite3d_additive.wgsl",
+                Some(header) if header.index_alpha => "internal://shaders/sprite3d_linear.wgsl",
+                _ => "internal://shaders/sprite3d.wgsl",
             };
             let uri = sprite_uri(name, frame).unwrap();
             let props = serde_json::json!([["_BaseMap", uri]]).to_string();
