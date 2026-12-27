@@ -1,0 +1,15 @@
+[package]
+name = "gold-game"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+deerpunk-engine-sdk = { package = "deerpunk-sdk-common", path = "../../../deerpunk/crates/sdk-common" }
+deerpunk-engine-network = { path = "../../../deerpunk/crates/engine-network" }
+gold-bsp-common = { path = "../bsp-common" }
+glam = { version = "0.33", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crc32fast = "1"
+log = "0.4"

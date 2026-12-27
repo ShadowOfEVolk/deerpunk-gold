@@ -1,0 +1,20 @@
+[package]
+name = "gold-game-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gold-game = { path = "../game" }
+gold-common = { path = "../common" }
+deerpunk-engine-sdk = { package = "deerpunk-sdk-common", path = "../../../deerpunk/crates/sdk-common" }
+gold-bsp-client = { path = "../bsp-client" }
+gold-bsp-common = { path = "../bsp-common" }
+gold-mdl-common = { path = "../mdl-common" }
+gold-mdl-client = { path = "../mdl-client" }
+gold-spr-common = { path = "../spr-common" }
+glam = "0.33"
+log = "0.4"
+kira = { version = "0.9.6", default-features = false, features = ["wav", "mp3"] }
+cpal = "0.15.3"
+mint = "0.5"

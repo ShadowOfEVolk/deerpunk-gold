@@ -201,6 +201,16 @@ const ANIM_SIZE: usize = 12; // six u16 track offsets
 /// `mstudioseqdesc_t.flags`: looping playback.
 const STUDIO_LOOPING: u32 = 1;
 
+/// A single pose can be authored without a clock. Give playback a finite
+/// time base without accepting zero-rate animations with multiple frames.
+pub fn playback_fps(fps: f32, frames: u32) -> f32 {
+    if frames == 1 && fps == 0.0 {
+        1.0
+    } else {
+        fps
+    }
+}
+
 // studiohdr_t field offsets (bytes).
 const HDR_NUM_BONES: usize = 140;
 const HDR_BONE_INDEX: usize = 144;
@@ -284,10 +294,12 @@ pub fn load(path: impl AsRef<Path>) -> Result<StudioModelData, String> {
 }
 
 /// Load bind-pose geometry in an explicit frame, before computing bounds.
-pub fn load_in_basis(path: impl AsRef<Path>, basis: StaticBasis) -> Result<StudioModelData, String> {
+pub fn load_in_basis(
+    path: impl AsRef<Path>,
+    basis: StaticBasis,
+) -> Result<StudioModelData, String> {
     let path = path.as_ref();
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("studio: cannot read {}: {e}", path.display()))?;
+    let bytes = read_studio(path)?;
     let label = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -295,6 +307,101 @@ pub fn load_in_basis(path: impl AsRef<Path>, basis: StaticBasis) -> Result<Studi
     parse(&bytes, &label, basis)
 }
 
+/// Resolve split Studio v10 files into one address space for both parsers.
+/// Only use siblings derived from the model stem, never paths in the file.
+pub fn read_studio(path: impl AsRef<Path>) -> Result<Vec<u8>, String> {
+    let path = path.as_ref();
+    let mut bytes = std::fs::read(path).map_err(|e| format!("studio: {}: {e}", path.display()))?;
+    if bytes.len() < HEADER_SIZE || !bytes.starts_with(b"IDST\x0a\0\0\0") {
+        return Ok(bytes); // The parser reports unsupported headers.
+    }
+    let field =
+        |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let offset = |base: usize, local: usize, len: usize| -> Result<[u8; 4], String> {
+        if local >= len || base + local > i32::MAX as usize {
+            return Err(format!(
+                "{}: invalid sidecar offset {local}",
+                path.display()
+            ));
+        }
+        Ok(((base + local) as u32).to_le_bytes())
+    };
+    let sibling = |suffix: &str| {
+        let mut name = path.file_stem().unwrap_or_default().to_owned();
+        name.push(suffix);
+        path.with_file_name(name)
+    };
+    if field(&bytes, HDR_NUM_TEXTURES) == 0 && field(&bytes, HDR_NUM_BODYPARTS) != 0 {
+        let lower = sibling("t.mdl");
+        let tex_path = if lower.is_file() {
+            lower
+        } else {
+            sibling("T.mdl")
+        };
+        if tex_path.is_file() {
+            let mut tex =
+                std::fs::read(&tex_path).map_err(|e| format!("{}: {e}", tex_path.display()))?;
+            if tex.len() < HEADER_SIZE || !tex.starts_with(b"IDST\x0a\0\0\0") {
+                return Err(format!("{}: invalid texture header", tex_path.display()));
+            }
+            let first = field(&tex, HDR_TEXTURE_INDEX);
+            let count = field(&tex, HDR_NUM_TEXTURES);
+            if first < HEADER_SIZE || first + count * TEXTURE_SIZE > tex.len() {
+                return Err(format!("{}: invalid texture table", tex_path.display()));
+            }
+            for i in 0..count {
+                let at = first + i * TEXTURE_SIZE + 76;
+                let absolute = offset(bytes.len(), field(&tex, at), tex.len())?;
+                tex[at..at + 4].copy_from_slice(&absolute);
+            }
+            bytes[HDR_NUM_TEXTURES..HDR_NUM_BODYPARTS]
+                .copy_from_slice(&tex[HDR_NUM_TEXTURES..HDR_NUM_BODYPARTS]);
+            for at in [HDR_TEXTURE_INDEX, 188, HDR_SKIN_INDEX] {
+                let absolute = offset(bytes.len(), field(&tex, at), tex.len())?;
+                bytes[at..at + 4].copy_from_slice(&absolute);
+            }
+            bytes.extend_from_slice(&tex);
+        }
+    }
+    let groups = field(&bytes, 172);
+    if groups > 1 {
+        let start = field(&bytes, HDR_SEQ_INDEX);
+        let count = field(&bytes, HDR_NUM_SEQ);
+        if groups > 256 || start < HEADER_SIZE || start + count * SEQDESC_SIZE > bytes.len() {
+            return Err(format!("{}: invalid sequence group table", path.display()));
+        }
+        let mut spans = vec![None; groups];
+        for i in 0..count {
+            let seq = start + i * SEQDESC_SIZE;
+            let group = field(&bytes, seq + 156);
+            if group == 0 {
+                continue;
+            }
+            let slot = spans
+                .get_mut(group)
+                .ok_or_else(|| format!("invalid sequence group {group}"))?;
+            let (base, len) = if let Some(span) = *slot {
+                span
+            } else {
+                let file = sibling(&format!("{group:02}.mdl"));
+                let data = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+                if !data.starts_with(b"IDSQ\x0a\0\0\0") {
+                    return Err(format!("{}: invalid animation group", file.display()));
+                }
+                let span = (bytes.len(), data.len());
+                bytes.extend_from_slice(&data);
+                *slot = Some(span);
+                span
+            };
+            let at = seq + SEQ_ANIM_INDEX;
+            let absolute = offset(base, field(&bytes, at), len)?;
+            bytes[at..at + 4].copy_from_slice(&absolute);
+            bytes[seq + 156..seq + 160].fill(0);
+        }
+        bytes[172..176].copy_from_slice(&1u32.to_le_bytes());
+    }
+    Ok(bytes)
+}
 /// Position of one studio attachment in the MDL's coordinate system.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StudioAttachment {
@@ -307,7 +414,11 @@ pub struct StudioAttachment {
 impl StudioAttachment {
     /// Authored attachment name, excluding the fixed-width field's NUL padding.
     pub fn name(&self) -> Option<&str> {
-        let len = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+        let len = self
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.name.len());
         std::str::from_utf8(&self.name[..len]).ok()
     }
 
@@ -535,6 +646,48 @@ fn rotate_vector(m: &Matrix3x4, n: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Decode only the texture table of a model returned by `read_studio`.
+pub fn decode_textures(data: &[u8], label: &str) -> Result<Vec<StudioTexture>, String> {
+    let rd = Rd { data, label };
+    let count = rd.u32(HDR_NUM_TEXTURES)? as usize;
+    let index = rd.u32(HDR_TEXTURE_INDEX)? as usize;
+    let table = rd.span(index, count * TEXTURE_SIZE, "texture array")?;
+    let mut textures = Vec::with_capacity(count);
+    for (i, entry) in table.chunks_exact(TEXTURE_SIZE).enumerate() {
+        let name =
+            String::from_utf8_lossy(entry[..64].split(|&b| b == 0).next().unwrap()).into_owned();
+        let flags = u32::from_le_bytes(entry[64..68].try_into().unwrap());
+        let width = u32::from_le_bytes(entry[68..72].try_into().unwrap());
+        let height = u32::from_le_bytes(entry[72..76].try_into().unwrap());
+        let start = u32::from_le_bytes(entry[76..80].try_into().unwrap()) as usize;
+        if width == 0 || height == 0 {
+            return Err(rd.err(format!(
+                "texture {i} ({name}) has zero size {width}x{height}"
+            )));
+        }
+        let pixels = width as usize * height as usize;
+        let indices = rd.span(start, pixels, "texture pixels")?;
+        let palette = rd.span(start + pixels, 768, "texture palette")?;
+        let mut rgba = Vec::with_capacity(pixels * 4);
+        for &idx in indices {
+            if flags & STUDIO_NF_MASKED != 0 && idx == 255 {
+                rgba.extend_from_slice(&[0; 4]);
+            } else {
+                let c = idx as usize * 3;
+                rgba.extend_from_slice(&[palette[c], palette[c + 1], palette[c + 2], 255]);
+            }
+        }
+        textures.push(StudioTexture {
+            name,
+            flags,
+            width,
+            height,
+            rgba,
+        });
+    }
+    Ok(textures)
+}
+
 fn parse(data: &[u8], label: &str, basis: StaticBasis) -> Result<StudioModelData, String> {
     let rd = Rd { data, label };
     if data.len() < HEADER_SIZE {
@@ -557,8 +710,6 @@ fn parse(data: &[u8], label: &str, basis: StaticBasis) -> Result<StudioModelData
     let weighted = rd.u32(weights::HDR_FLAGS)? & weights::STUDIO_HAS_BONEWEIGHTS != 0;
     let num_bones = rd.u32(HDR_NUM_BONES)? as usize;
     let bone_index = rd.u32(HDR_BONE_INDEX)? as usize;
-    let num_textures = rd.u32(HDR_NUM_TEXTURES)? as usize;
-    let texture_index = rd.u32(HDR_TEXTURE_INDEX)? as usize;
     let num_skin_ref = rd.u32(HDR_NUM_SKIN_REF)? as usize;
     let num_skin_families = rd.u32(HDR_NUM_SKIN_FAMILIES)? as usize;
     let skin_index = rd.u32(HDR_SKIN_INDEX)? as usize;
@@ -651,6 +802,7 @@ fn parse(data: &[u8], label: &str, basis: StaticBasis) -> Result<StudioModelData
                 .try_into()
                 .unwrap(),
         );
+        let fps = playback_fps(fps, numframes as u32);
         if !fps.is_finite() || fps <= 0.0 {
             return Err(rd.err(format!("sequence {s} ({label}) has bad fps {fps}")));
         }
@@ -718,55 +870,8 @@ fn parse(data: &[u8], label: &str, basis: StaticBasis) -> Result<StudioModelData
     let bone_for =
         |index: u8| -> Matrix3x4 { bone_world.get(index as usize).copied().unwrap_or(identity) };
 
-    // --- textures: indexed pixels + RGB palette ------------------------------
-    let tex_span = rd.span(texture_index, num_textures * TEXTURE_SIZE, "texture array")?;
-    let mut textures = Vec::with_capacity(num_textures);
-    for i in 0..num_textures {
-        let base = i * TEXTURE_SIZE;
-        let name = String::from_utf8_lossy(&tex_span[base..base + 64])
-            .split('\0')
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        let tex_flags = u32::from_le_bytes(tex_span[base + 64..base + 68].try_into().unwrap());
-        let width = u32::from_le_bytes(tex_span[base + 68..base + 72].try_into().unwrap());
-        let height = u32::from_le_bytes(tex_span[base + 72..base + 76].try_into().unwrap());
-        let data_off =
-            u32::from_le_bytes(tex_span[base + 76..base + 80].try_into().unwrap()) as usize;
-        if width == 0 || height == 0 {
-            return Err(rd.err(format!(
-                "texture {i} ({name}) has zero size {width}x{height}"
-            )));
-        }
-        let pixels = width as usize * height as usize;
-        let pixel_data = rd.span(data_off, pixels, &format!("texture {i} ({name}) pixels"))?;
-        let palette = rd.span(
-            data_off + pixels,
-            768,
-            &format!("texture {i} ({name}) palette"),
-        )?;
-        // Binary alpha: a masked texture's palette index 255 is the cutout
-        // color. It decodes to fully transparent with RGB zeroed
-        // (premultiplied-alpha convention, keeps filtered edges clean);
-        // every other texel stays opaque with its palette RGB.
-        let masked = tex_flags & STUDIO_NF_MASKED != 0;
-        let mut rgba = Vec::with_capacity(pixels * 4);
-        for &idx in pixel_data {
-            if masked && idx == 255 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                let c = idx as usize * 3;
-                rgba.extend_from_slice(&[palette[c], palette[c + 1], palette[c + 2], 255]);
-            }
-        }
-        textures.push(StudioTexture {
-            name,
-            flags: tex_flags,
-            width,
-            height,
-            rgba,
-        });
-    }
+    let textures = decode_textures(data, label)?;
+    let num_textures = textures.len();
 
     // --- skin families -------------------------------------------------------
     let mut skins = Vec::with_capacity(num_skin_families);
@@ -1315,7 +1420,10 @@ mod tests {
         assert!(nan.is_nan());
         assert!(nan.is_sign_positive());
         // Payload bits survive the widening.
-        assert_eq!(half_to_float(0x7e00).to_bits(), f32::INFINITY.to_bits() | (0x200 << 13));
+        assert_eq!(
+            half_to_float(0x7e00).to_bits(),
+            f32::INFINITY.to_bits() | (0x200 << 13)
+        );
     }
 
     #[test]
@@ -1353,7 +1461,11 @@ mod tests {
         let a = (c - s) * 0.5;
         let b = (c + s) * 0.5;
         let [x, y, z] = transform_point(&quaternion_matrix([a, b, a, b]), [2.0, 1.0, 0.0]);
-        for (actual, expected) in attachment.static_model_position().into_iter().zip([-y, x, z]) {
+        for (actual, expected) in attachment
+            .static_model_position()
+            .into_iter()
+            .zip([-y, x, z])
+        {
             assert!((actual - expected).abs() < 1e-5);
         }
         assert_eq!(read_attachment(&mdl, 1).unwrap(), None);

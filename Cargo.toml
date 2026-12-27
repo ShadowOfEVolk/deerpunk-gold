@@ -1,3 +1,9 @@
+[package]
+name = "gold"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
 [workspace]
 resolver = "2"
 members = [
@@ -8,7 +14,13 @@ members = [
     "crates/spr-client",
     "crates/mdl-client",
     "crates/common",
+    "crates/game",
+    "crates/game-client",
+    "crates/ride-client",
+    "crates/ride-server",
 ]
+
+default-members = [".", "crates/*"]
 
 [workspace.package]
 version = "0.1.0"

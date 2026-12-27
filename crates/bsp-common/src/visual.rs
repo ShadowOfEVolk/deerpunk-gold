@@ -153,6 +153,17 @@ fn wad_files_for(bsp_path: &Path, data: &[u8]) -> Vec<wad::WadFile> {
 }
 
 pub fn world_visual(bsp_path: &Path) -> Result<WorldVisual, String> {
+    world_visual_with_textures(bsp_path, |_, _, _, _| Ok(()))
+}
+
+/// Visit each distinct albedo during the visual build, before the WADs are
+/// dropped. Hosts mounting external maps can populate their texture cache
+/// without copying files into the gamedir or decoding every WAD per material.
+/// The callback gets the group name, native width, height and sRGB RGBA8.
+pub fn world_visual_with_textures(
+    bsp_path: &Path,
+    upload: impl FnMut(&str, u32, u32, &[u8]) -> Result<(), String>,
+) -> Result<WorldVisual, String> {
     let data = std::fs::read(bsp_path).map_err(|e| format!("{}: {e}", bsp_path.display()))?;
     let wads = wad_files_for(bsp_path, &data);
     // Deluxemap source, in Xash order: the BSP's XASH v4 extra lump 0, else
@@ -163,7 +174,7 @@ pub fn world_visual(bsp_path: &Path) -> Result<WorldVisual, String> {
             let p = bsp_path.with_extension("dlit");
             std::fs::read(&p).ok().inspect(|_| log::info!("[gold-bsp] using sidecar {}", p.display()))
         });
-    world_visual_from_bytes(&data, &wads, deluxe_bytes.as_deref())
+    world_visual_from_bytes(&data, &wads, deluxe_bytes.as_deref(), upload)
         .map_err(|e| format!("{}: {e}", bsp_path.display()))
 }
 
@@ -455,6 +466,7 @@ fn world_visual_from_bytes(
     data: &[u8],
     wads: &[wad::WadFile],
     deluxe_bytes: Option<&[u8]>,
+    mut upload: impl FnMut(&str, u32, u32, &[u8]) -> Result<(), String>,
 ) -> Result<WorldVisual, String> {
     let lumps = bsp_header(data)?;
     let tex_lump = tex_lump_bytes(data, lumps[LUMP_TEXTURES]);
@@ -482,8 +494,8 @@ fn world_visual_from_bytes(
         faces: Vec<usize>,
     }
     let mut groups: std::collections::BTreeMap<(u32, String, u32), GroupInfo> = Default::default();
-    // Resolution cache by lowercase entry name (None = unresolvable).
-    let mut resolved: HashMap<String, Option<(String, u32, u32)>> = HashMap::new();
+    // Resolution cache by lowercase entry name.
+    let mut resolved: HashMap<String, (String, u32, u32)> = HashMap::new();
     for (fi, f) in walk.iter().enumerate() {
         let entry = (f.miptex >= 0)
             .then(|| entries.get(f.miptex as usize).and_then(|e| e.as_ref()))
@@ -491,21 +503,22 @@ fn world_visual_from_bytes(
         let (texture, w, h) = match entry.filter(|e| !e.name.is_empty()) {
             Some(e) => {
                 let key = e.name.to_ascii_lowercase();
-                let hit = resolved.entry(key).or_insert_with(|| {
-                    resolve_entry_pixels(e, tex_lump, wads)
-                        .filter(|t| t.width != 0 && t.height != 0)
-                        .map(|t| (t.name, t.width, t.height))
-                });
-                match hit {
-                    Some((name, w, h)) => (name.clone(), *w, *h),
-                    None => {
-                        log::warn!(
-                            "[gold-bsp] texture '{}' not found in wads; \
-                             fallback group '{}:missing'",
-                            e.name,
-                            e.name
-                        );
-                        (format!("{}:missing", e.name), 1, 1)
+                use std::collections::hash_map::Entry;
+                match resolved.entry(key) {
+                    Entry::Occupied(hit) => hit.get().clone(),
+                    Entry::Vacant(slot) => {
+                        let info = if let Some(t) = resolve_entry_pixels(e, tex_lump, wads)
+                            .filter(|t| t.width != 0 && t.height != 0)
+                        {
+                            upload(&t.name, t.width, t.height, &t.rgba)?;
+                            (t.name, t.width, t.height)
+                        } else {
+                            let name = format!("{}:missing", e.name);
+                            log::warn!("[gold-bsp] missing texture '{}'", e.name);
+                            upload(&name, 1, 1, &[255; 4])?;
+                            (name, 1, 1)
+                        };
+                        slot.insert(info).clone()
                     }
                 }
             }

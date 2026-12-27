@@ -1,0 +1,11 @@
+{
+  "components": {
+    "TransformComponent": {},
+    "BspModel": 0,
+    "NetworkEntity": {
+      "cold": ["BspModel.index"],
+      "hot": ["TransformComponent.position", "TransformComponent.rotation"],
+      "interpolate": true
+    }
+  }
+}

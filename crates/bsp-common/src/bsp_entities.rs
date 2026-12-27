@@ -8,30 +8,46 @@ pub type EntityKv = HashMap<String, String>;
 /// Parse `"key" "value"` pairs inside `{ ... }` blocks from the entities lump.
 pub fn parse_entity_blocks(entities: &str) -> Vec<EntityKv> {
     let mut out = Vec::new();
-    for block in entities.split('{').skip(1) {
-        let body = block.split('}').next().unwrap_or("");
-        let kv = parse_quoted_pairs(body);
-        if !kv.is_empty() {
-            out.push(kv);
+    let mut rest = entities;
+    let mut block = None;
+    let mut key = None;
+    // Braces delimit entities only outside quotes. Masked texture names
+    // (notably infodecal's "{shot1") start with a literal opening brace.
+    while let Some(i) = rest.find(['{', '}', '"', '/']) {
+        let token = rest.as_bytes()[i];
+        rest = &rest[i + 1..];
+        match token {
+            b'/' if rest.starts_with('/') => {
+                rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
+            }
+            b'{' => {
+                block = Some(EntityKv::new());
+                key = None;
+            }
+            b'}' => {
+                if let Some(kv) = block.take().filter(|kv| !kv.is_empty()) {
+                    out.push(kv);
+                }
+            }
+            b'"' => {
+                let Some((value, tail)) = rest.split_once('"') else {
+                    break;
+                };
+                rest = tail;
+                if let Some(kv) = &mut block {
+                    match key.take() {
+                        Some("") => {}
+                        Some(k) => {
+                            kv.insert(k.to_owned(), value.to_owned());
+                        }
+                        None => key = Some(value),
+                    }
+                }
+            }
+            _ => {}
         }
     }
     out
-}
-
-fn parse_quoted_pairs(body: &str) -> EntityKv {
-    let mut map = HashMap::new();
-    // split('"'): odd indices are quoted tokens → key, value, key, value, …
-    let parts: Vec<&str> = body.split('"').collect();
-    let mut i = 1usize;
-    while i + 2 < parts.len() {
-        let key = parts[i];
-        let val = parts[i + 2];
-        if !key.is_empty() {
-            map.insert(key.to_string(), val.to_string());
-        }
-        i += 4;
-    }
-    map
 }
 
 /// Parse `"x y z"` space-separated floats.
@@ -46,6 +62,20 @@ pub fn parse_vec3_str(s: &str) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_braces_keep_the_decal_and_following_entity_indices() {
+        let rows = parse_entity_blocks(
+            r#"
+            // { "classname" "disabled" }
+            { "texture" "{SHOT1" "classname" "infodecal" "origin" "0 1 2" }
+            { "message" "a } { b" "classname" "env_message" }
+        "#,
+        );
+        assert_eq!(rows[0]["texture"], "{SHOT1");
+        assert_eq!(rows[0]["origin"], "0 1 2");
+        assert_eq!(rows[1]["message"], "a } { b");
+    }
 
     #[test]
     fn parse_two_entities() {

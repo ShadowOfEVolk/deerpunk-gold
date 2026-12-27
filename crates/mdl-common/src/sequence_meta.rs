@@ -57,7 +57,9 @@ pub fn read_sequence_bounds(
     if count == 0 || (start as usize) < crate::HEADER_SIZE {
         return None;
     }
-    reader.seek(std::io::SeekFrom::Start(u64::from(start))).ok()?;
+    reader
+        .seek(std::io::SeekFrom::Start(u64::from(start)))
+        .ok()?;
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     let mut desc = [0; crate::SEQDESC_SIZE];
@@ -105,11 +107,11 @@ pub fn read_sequence_event(bytes: &[u8], sequence: usize, tag: &str) -> Result<(
     ))
 }
 
-/// An anim event of one sequence: `mstudioevent_t.frame` and its NUL-terminated
-/// `options` (the tag the server dispatches on).
+/// A studio marker. Numeric events need not have an options string.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SequenceEvent {
     pub frame: u32,
+    pub id: i32,
     pub tag: String,
 }
 
@@ -150,7 +152,7 @@ pub fn read_sequence_events(bytes: &[u8], sequence: usize) -> Result<SequenceEve
         .nth(sequence)
         .ok_or_else(|| format!("sequence events: sequence {sequence} out of range"))?;
     let frames = word(desc, crate::SEQ_NUM_FRAMES) as i32;
-    let fps = f32::from_bits(word(desc, crate::SEQ_FPS));
+    let fps = crate::playback_fps(f32::from_bits(word(desc, crate::SEQ_FPS)), frames as u32);
     if frames <= 0 || !fps.is_finite() || fps <= 0.0 || !((frames - 1) as f32 / fps).is_finite() {
         return Err(format!(
             "sequence events: invalid timing for sequence {sequence}"
@@ -175,6 +177,7 @@ pub fn read_sequence_events(bytes: &[u8], sequence: usize) -> Result<SequenceEve
         }
         out.push(SequenceEvent {
             frame: frame as u32,
+            id: word(event, 4) as i32,
             tag: String::from_utf8_lossy(&options[..end]).into_owned(),
         });
     }
@@ -223,7 +226,7 @@ pub fn read_sequence_meta(bytes: &[u8]) -> Result<Vec<SequenceMeta>, String> {
         let frames = i32_at(span, crate::SEQ_NUM_FRAMES).max(0) as u32;
         out.push(SequenceMeta {
             label,
-            fps,
+            fps: crate::playback_fps(fps, frames),
             looping: flags & crate::STUDIO_LOOPING != 0,
             frames,
             activity: i32_at(span, SEQ_ACTIVITY),
@@ -254,6 +257,8 @@ mod tests {
             (EVENT_DESC + SEQ_NUM_EVENTS, 2),
             (EVENT_DESC + SEQ_EVENT_INDEX, EVENT_TABLE as u32),
             (EVENT_TABLE + EVENT_SIZE, 3),
+            (EVENT_TABLE + 4, 1004),
+            (EVENT_TABLE + EVENT_SIZE + 4, 2),
         ] {
             put_word(&mut bytes, offset, value);
         }
@@ -269,7 +274,11 @@ mod tests {
         let mut bytes = event_model();
         bytes[..4].copy_from_slice(b"IDST");
         put_word(&mut bytes, 4, 10);
-        put_word(&mut bytes, crate::HEADER_SIZE + SEQ_BB_MIN, (-5.0f32).to_bits());
+        put_word(
+            &mut bytes,
+            crate::HEADER_SIZE + SEQ_BB_MIN,
+            (-5.0f32).to_bits(),
+        );
         put_word(&mut bytes, EVENT_DESC + SEQ_BB_MAX + 8, 32.0f32.to_bits());
         assert_eq!(
             read_sequence_bounds(std::io::Cursor::new(&bytes)),
@@ -333,10 +342,12 @@ mod tests {
             [
                 SequenceEvent {
                     frame: 0,
+                    id: 1004,
                     tag: "impact".into()
                 },
                 SequenceEvent {
                     frame: 3,
+                    id: 2,
                     tag: "hit".into()
                 },
             ]

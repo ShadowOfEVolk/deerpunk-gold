@@ -1,0 +1,12 @@
+<rml>
+<head>
+  <title>Map messages</title>
+  <style>
+    body { width: 100%; height: 100%; display: block; pointer-events: none; }
+    #caption { display: block; position: absolute; font-family: LatoLatin; font-size: 21dp; white-space: pre; }
+  </style>
+</head>
+<body onload="caption = document:GetElementById('caption')">
+  <div id="caption"/>
+</body>
+</rml>

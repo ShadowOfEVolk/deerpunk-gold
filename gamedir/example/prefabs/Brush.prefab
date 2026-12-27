@@ -1,0 +1,10 @@
+{
+  "components": {
+    "TransformComponent": {},
+    "BspModel": 0,
+    "NetworkEntity": {
+      "cold": ["BspModel.index"],
+      "dormant": true
+    }
+  }
+}

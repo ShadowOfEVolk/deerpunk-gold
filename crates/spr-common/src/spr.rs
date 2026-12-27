@@ -114,7 +114,14 @@ fn take_frame<'a>(frames: &mut &'a [u8]) -> Result<(SprGeometry, &'a [u8]), Stri
     let pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or("sprite frame dimensions overflow")?;
-    Ok((SprGeometry { origin, width, height }, take(frames, pixels)?))
+    Ok((
+        SprGeometry {
+            origin,
+            width,
+            height,
+        },
+        take(frames, pixels)?,
+    ))
 }
 
 /// Read frame `frame` of a `.spr`. Grouped frames (`group != 0`) and unknown
@@ -132,7 +139,14 @@ pub fn parse_spr_frame(data: &[u8], frame: usize) -> Result<SprFrame, String> {
     for _ in 0..frame {
         take_frame(&mut frames)?;
     }
-    let (SprGeometry { origin, width, height }, pixels) = take_frame(&mut frames)?;
+    let (
+        SprGeometry {
+            origin,
+            width,
+            height,
+        },
+        pixels,
+    ) = take_frame(&mut frames)?;
     let mut rgba = Vec::with_capacity(pixels.len() * 4);
     if header.index_alpha {
         let last = usize::from(LAST_PALETTE_INDEX) * 3;
@@ -145,12 +159,26 @@ pub fn parse_spr_frame(data: &[u8], frame: usize) -> Result<SprFrame, String> {
         }
     } else {
         for &i in pixels {
-            let rgb = &palette[usize::from(i) * 3..][..3];
+            // Additive blending sums RGB regardless of alpha. A colored
+            // transparent key must contribute no light, even after filtering.
+            if i == LAST_PALETTE_INDEX {
+                rgba.extend_from_slice(&[0; 4]);
+                continue;
+            }
+            let start = usize::from(i) * 3;
+            let rgb = palette
+                .get(start..start + 3)
+                .ok_or("sprite palette index out of range")?;
             rgba.extend_from_slice(rgb);
-            rgba.push(if i == LAST_PALETTE_INDEX { 0 } else { 255 });
+            rgba.push(255);
         }
     }
-    Ok(SprFrame { rgba, width, height, origin })
+    Ok(SprFrame {
+        rgba,
+        width,
+        height,
+        origin,
+    })
 }
 
 fn take<'a>(p: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
@@ -219,12 +247,12 @@ mod tests {
     }
 
     #[test]
-    fn other_formats_keep_existing_palette_and_transparent_index() {
+    fn transparent_key_contributes_no_light_even_with_a_colored_palette_entry() {
         for format in [0, SPR_ADDITIVE, 3] {
             let sprite = sprite_with_indexed_pixels(format);
             assert_eq!(
                 parse_spr_frame(&sprite, 0).unwrap().rgba,
-                [0, 0, 0, 255, 202, 108, 26, 255, 19, 117, 221, 0],
+                [0, 0, 0, 255, 202, 108, 26, 255, 0, 0, 0, 0],
                 "format {format}"
             );
         }

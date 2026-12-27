@@ -1,0 +1,12 @@
+<rml>
+<head>
+  <title>Screen fades</title>
+  <style>
+    body { width: 100%; height: 100%; display: block; pointer-events: none; }
+    #fade { display: block; position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+  </style>
+</head>
+<body onload="fade = document:GetElementById('fade')">
+  <div id="fade"/>
+</body>
+</rml>

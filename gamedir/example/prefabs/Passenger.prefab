@@ -1,0 +1,9 @@
+{
+  "components": {
+    "TransformComponent": {},
+    "NetworkEntity": {
+      "hot": ["TransformComponent.position", "TransformComponent.rotation"],
+      "interpolate": true
+    }
+  }
+}

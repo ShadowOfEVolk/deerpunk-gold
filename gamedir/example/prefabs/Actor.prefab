@@ -1,0 +1,12 @@
+{
+  "components": {
+    "TransformComponent": {},
+    "StudioModel": {},
+    "StudioAnim": {},
+    "NetworkEntity": {
+      "cold": ["StudioModel.model", "StudioModel.body", "StudioModel.skin"],
+      "hot": ["TransformComponent.position", "TransformComponent.rotation", "StudioAnim.sequence", "StudioAnim.gait_sequence"],
+      "interpolate": true
+    }
+  }
+}

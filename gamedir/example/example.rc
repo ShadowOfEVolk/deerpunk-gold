@@ -1,0 +1,15 @@
+exec configs/video.cfg
+exec configs/config.cfg
+ bind w +forward
+ bind s +back
+ bind a +moveleft
+ bind d +moveright
+ bind space +jump
+ bind ctrl +duck
+ bind shift +speed
+ bind escape pause
+sv_aoi_radius 0
+r_gbuffer 1
+r_shadows 0
+r_bloom 0
+stuffcmds

@@ -2,8 +2,11 @@
 //! resources (`v1:anim:skeleton_build`, `v1:anim:bind_set`,
 //! `v1:anim:animation_build`), client entities with `SkinnedMesh3D` +
 //! `AnimationPlayer` under the replicated `StudioModel` entity; the bone
-//! palettes are written by the engine playback system, sequence selection is
-//! the replicated hot `StudioAnim { sequence: u32 }` component.
+//! palettes are written by the engine playback system, sequence and gait
+//! selection are the replicated hot `StudioAnim { sequence, gait_sequence }`
+//! component. The gait rides `AnimationPlayer.upper[0]` on the lower-body
+//! joint mask, stride-clocked by the client-measured plane speed
+//! (`sync_sequences`; `0` = absent — the legs stay on the base clip).
 //!
 //! Differences from the static path (`crate::visual::load_studio_model`):
 //!
@@ -53,7 +56,8 @@
 use std::collections::{HashMap, HashSet};
 
 use deerpunk_engine_sdk::engine::components::{
-    AnimLoopMode, AnimationPlayer, MeshGroup, MultiMesh3D, SkinnedMesh3D,
+    AnimLoopMode, AnimationPlayer, MeshGroup, MultiMesh3D, PoseOverride, SkinnedMesh3D,
+    TransformComponent,
 };
 use deerpunk_engine_sdk::engine::material::{MaterialHandle, MeshUniformAux};
 use deerpunk_engine_sdk::engine::resource::mesh::Mesh;
@@ -93,6 +97,8 @@ const RZ90_QUAT: [f32; 4] = [
 
 const HDR_NUM_BONES: usize = 140;
 const HDR_BONE_INDEX: usize = 144;
+const HDR_NUM_BONE_CONTROLLERS: usize = 148;
+const HDR_BONE_CONTROLLER_INDEX: usize = 152;
 const HDR_NUM_SEQ: usize = 164;
 const HDR_SEQ_INDEX: usize = 168;
 const HDR_NUM_SEQ_GROUPS: usize = 172;
@@ -110,6 +116,19 @@ const HEADER_SIZE: usize = 244;
 const HDR_FLAGS: usize = weights::HDR_FLAGS;
 
 const BONE_SIZE: usize = 112; // name[32] parent flags ctrl[6] value[6] scale[6]
+/// `mstudiobonecontroller_t` (GoldSrc v10): `bone type start end unused index`
+/// — one `i32` wider than the old SDK header; the 5th int is unused and the
+/// 6th carries the driver slot ([`MOUTH_CONTROLLER_SLOT`]).
+const BONE_CONTROLLER_SIZE: usize = 24;
+/// `mstudiobonecontroller_t.type` bits: local-rotation Euler channels
+/// (HLSDK studio.h `STUDIO_XR`/`YR`/`ZR`). A mouth controller carries one.
+const STUDIO_XR: u32 = 0x0008;
+const STUDIO_YR: u32 = 0x0010;
+const STUDIO_ZR: u32 = 0x0020;
+/// `mstudiobonecontroller_t.index` slot of the mouth driver: 0..3 are the
+/// replicated controller bytes, 4 is driven by the engine's mouth-open value
+/// (Xash3D `STUDIO_MOUTH`) — where a lip-sync source maps in.
+const MOUTH_CONTROLLER_SLOT: i32 = 4;
 const TEXTURE_SIZE: usize = 80; // name[64] flags width height index
 const BODYPART_SIZE: usize = 76; // name[64] nummodels base modelindex
 const MODEL_SIZE: usize = 112; // name[64] type boundingradius nummesh …
@@ -122,6 +141,27 @@ const SKINNED_STRIDE: usize = 64;
 
 /// Crossfade between base sequences (idle↔walk etc.).
 const SEQ_FADE_SECONDS: f32 = 0.15;
+
+/// `AnimationPlayer.upper` slot of the gait layer (`ANIM_UPPER_LAYERS` = 3;
+/// slot 0 is the locomotion mix — aim/look overlays can take the others).
+const GAIT_LAYER: usize = 0;
+/// Fade between leg states (idle↔stride), as long as the base crossfade.
+const GAIT_FADE_SECONDS: f32 = 0.15;
+/// Weight the gait layer saturates at. The engine normalizes per-joint
+/// blends as `weight / (1 + weight)`, so 255 leaves a <0.5% base residue:
+/// visually the gait replaces the leg pose, like GoldSrc's outright
+/// gait-bone substitution.
+const GAIT_LAYER_WEIGHT: f32 = 255.0;
+/// Plane speed clamp of the stride clock: replication teleports and hitches
+/// must not whirl the legs (the legacy `gaitframe += movement/linearmovement`
+/// is equally bounded by real per-frame movement).
+const GAIT_SPEED_MAX: f32 = 1000.0;
+/// Usable stride-clock windows: shorter than one tick is quantization noise
+/// (the `!(dt >= min)` guard also rejects NaN), longer than half a second is
+/// a hitch or scene gap — such windows are dropped and the previous rate and
+/// ramp position hold.
+const GAIT_DT_MIN: f32 = 1.0 / 240.0;
+const GAIT_DT_MAX: f32 = 0.5;
 
 type Matrix3x4 = [[f32; 4]; 3];
 
@@ -143,6 +183,20 @@ enum SoleVert {
 }
 
 // --- raw .mdl: bones + sequences + skinned meshes --------------------------
+
+/// One `mstudiobonecontroller_t` entry of the file.
+struct MdlBoneController {
+    /// Bone the controller bends (MDL order = engine joints).
+    bone: u32,
+    /// Raw type bitfield; the mouth driver carries one rotation bit
+    /// ([`STUDIO_XR`]/[`STUDIO_YR`]/[`STUDIO_ZR`]).
+    type_bits: u32,
+    /// Controller value at driver 0 / 1 — degrees for rotation types.
+    start: f32,
+    end: f32,
+    /// Driver slot (0..3 controller bytes, 4 = mouth).
+    index: i32,
+}
 
 struct MdlBone {
     /// Bone name from the file (for the head/neck look driver).
@@ -237,6 +291,9 @@ struct Bodypart {
 struct MdlAnim {
     inverse_bind: Option<Vec<Matrix3x4>>,
     bones: Vec<MdlBone>,
+    /// Bone controllers; the mouth slot is converted into
+    /// [`ModelAnim::mouth`] once, at build time.
+    controllers: Vec<MdlBoneController>,
     sequences: Vec<MdlSeq>,
     /// Skin-family rows (texture-index remaps).
     skins: Vec<Vec<u16>>,
@@ -523,6 +580,27 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
         });
     }
 
+    // --- bone controllers (mouth driver lives at slot 4) --------------------
+    let num_controllers = rd.u32(HDR_NUM_BONE_CONTROLLERS)? as usize;
+    let controller_index = rd.u32(HDR_BONE_CONTROLLER_INDEX)? as usize;
+    let ctrl_span = rd.span(
+        controller_index,
+        num_controllers * BONE_CONTROLLER_SIZE,
+        "bone controller array",
+    )?;
+    let mut controllers = Vec::with_capacity(num_controllers);
+    for i in 0..num_controllers {
+        let base = i * BONE_CONTROLLER_SIZE;
+        controllers.push(MdlBoneController {
+            bone: u32::from_le_bytes(ctrl_span[base..base + 4].try_into().unwrap()),
+            type_bits: u32::from_le_bytes(ctrl_span[base + 4..base + 8].try_into().unwrap()),
+            start: f32::from_le_bytes(ctrl_span[base + 8..base + 12].try_into().unwrap()),
+            end: f32::from_le_bytes(ctrl_span[base + 12..base + 16].try_into().unwrap()),
+            // unused @16, driver slot @20 (GoldSrc v10 layout).
+            index: i32::from_le_bytes(ctrl_span[base + 20..base + 24].try_into().unwrap()),
+        });
+    }
+
     // --- sequences: stride 112 (classic) or 176 (pxstudiomdl) --------------
     // fps/flags/numframes are at the same offsets in both, animindex differs
     // (92 vs 124). Validate the WHOLE table: label, fps, frames, animindex
@@ -542,6 +620,7 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                 .is_some_and(|l| l.iter().all(|&b| (0x20..0x7f).contains(&b)));
             let fps = f32::from_le_bytes(table[q + 32..q + 36].try_into().unwrap());
             let numframes = u32::from_le_bytes(table[q + 56..q + 60].try_into().unwrap());
+            let fps = gold_mdl_common::playback_fps(fps, numframes);
             let animindex =
                 u32::from_le_bytes(table[q + aoff..q + aoff + 4].try_into().unwrap()) as usize;
             if !label_ok
@@ -576,9 +655,9 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                 .unwrap_or(&[]),
         )
         .into_owned();
-        let fps = rd.f32(q + 32)?;
         let flags = rd.u32(q + 36)?;
         let numframes = rd.u32(q + 56)?;
+        let fps = gold_mdl_common::playback_fps(rd.f32(q + 32)?, numframes);
         let animindex = rd.u32(q + animindex_off)? as usize;
         // linearmovement.x at @76 in both strides.
         let stride = rd.f32(q + 76).unwrap_or(0.0);
@@ -658,6 +737,7 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
             None
         },
         bones,
+        controllers,
         sequences,
         skins,
         bodyparts: Vec::with_capacity(num_bodyparts),
@@ -751,9 +831,11 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                 let ninfl = weights::influences(bytes, model_offset, true)?;
                 let (vinfl, ninfl) = match (vinfl, ninfl) {
                     (Some(v), Some(n)) => (v, n),
-                    _ => return Err(rd.err(format!(
+                    _ => {
+                        return Err(rd.err(format!(
                         "bodypart {i} submodel {m}: weighted model has no blend vertex/normal info"
-                    ))),
+                    )))
+                    }
                 };
                 if vinfl.len() != numverts || ninfl.len() != numnorms {
                     return Err(rd.err(format!(
@@ -1218,16 +1300,24 @@ struct ModelAnim {
     /// engine does not expose the sampled pose, so gold rebuilds the chain's
     /// current-frame worlds itself).
     data: Vec<u8>,
-    /// Look-driver bones (head, neck): "Bip01 Head" + its parent.
+    /// Look-driver bones (head, neck): the biped head and its parent.
     /// `None` — no head (not a biped). Bone order = skeleton joints.
     head_neck: Option<(u32, u32)>,
+    /// Mouth-driver joint, converted from the model's bone controller
+    /// (`index == 4`). `None` — the model has no mouth-driven joint.
+    mouth: Option<MouthJoint>,
     /// Torso twist chain + look pair ([`YawBones`]). `None` — not a biped.
     yaw: Option<YawBones>,
     // Preserve request indices even when a model lacks some joints.
     sockets: Box<[Option<Socket>]>,
-    /// "Upper body" mask (subtree of "Bip01 Spine": spine chain, arms, neck,
+    /// "Upper body" mask (subtree of the biped spine: spine chain, arms, neck,
     /// head) for the aim overlay of layers. `None` — no spine (not a biped).
     upper_mask: Option<[u64; 4]>,
+    /// "Lower body" mask (both leg subtrees; the root/pelvis ancestors and
+    /// the spine subtree stay with the base clip) — the joint mask of the
+    /// gait layer. `None` — not a biped: `StudioAnim.gait_sequence` is
+    /// ignored (warned once).
+    lower_mask: Option<[u64; 4]>,
     /// Model visual (ONE per model: all bodygroups in one mesh, groups as
     /// index ranges, masks per (body, skin)). `None` = not built yet; empty
     /// tables = poisoned (build failed).
@@ -1250,15 +1340,15 @@ impl SkinnedVisual {
             return None;
         }
         let base = self.base.tables[0].as_slice();
-        let mut replacements = self
-            .group_textures
-            .iter()
-            .zip(base)
-            .enumerate()
-            .filter_map(|(i, (&tex_i, group))| {
-                let &(_, material) = overrides.iter().find(|(index, _)| *index == tex_i)?;
-                (material != group.material).then_some((i, material))
-            });
+        let mut replacements =
+            self.group_textures
+                .iter()
+                .zip(base)
+                .enumerate()
+                .filter_map(|(i, (&tex_i, group))| {
+                    let &(_, material) = overrides.iter().find(|(index, _)| *index == tex_i)?;
+                    (material != group.material).then_some((i, material))
+                });
 
         // No matching changes: use the model's original table directly.
         let (i, material) = replacements.next()?;
@@ -1308,6 +1398,16 @@ struct AnimEntry {
     extra_view: Option<(EntityId, Box<[u64]>)>,
     /// Last written `StudioAnim.sequence` value.
     last_sequence: Option<u32>,
+    /// Last applied `StudioAnim.gait_sequence` value.
+    last_gait: Option<u32>,
+    /// Gait layer ramp position (perceived leg blend 0..1); the layer's
+    /// weight is [`gait_layer_weight`] of this.
+    gait_weight: f32,
+    /// Plane speed held across short measurement windows.
+    gait_speed: f32,
+    /// (scene time, position) of the previous gait pass — the stride-clock
+    /// window. `None` until a transform is seen.
+    gait_motion: Option<(f32, [f32; 3])>,
 }
 
 /// Skinned-path cache; owned by the caller.
@@ -1317,6 +1417,8 @@ pub struct AnimState {
     entries: HashMap<EntityId, AnimEntry>,
     /// Models already warned about an out-of-range sequence.
     warned_sequence: HashSet<String>,
+    /// Models already warned about an unplayable/ignored gait sequence.
+    warned_gait: HashSet<String>,
 }
 
 impl Default for AnimState {
@@ -1326,6 +1428,7 @@ impl Default for AnimState {
             models: HashMap::new(),
             entries: HashMap::new(),
             warned_sequence: HashSet::new(),
+            warned_gait: HashSet::new(),
         }
     }
 }
@@ -1389,7 +1492,11 @@ impl AnimState {
         };
         let w = &api.client_world;
         if entry.extra_view.is_none() {
-            let Some(visual) = self.models.get_mut(&entry.key).and_then(|m| m.visual.as_mut()) else {
+            let Some(visual) = self
+                .models
+                .get_mut(&entry.key)
+                .and_then(|m| m.visual.as_mut())
+            else {
                 return;
             };
             let groups = entry.override_groups.as_deref();
@@ -1406,9 +1513,17 @@ impl AnimState {
             full.layer_mask = layer;
             let child = w.spawn();
             use deerpunk_engine_sdk::engine::components::TransformComponent;
-            w.set(child, TransformComponent::index(), TransformComponent::default());
+            w.set(
+                child,
+                TransformComponent::index(),
+                TransformComponent::default(),
+            );
             w.set_parent(child, Some(entity));
-            w.set(child, SkinnedMesh3D::index(), SkinnedMesh3D::new(entry.bone_buffer));
+            w.set(
+                child,
+                SkinnedMesh3D::index(),
+                SkinnedMesh3D::new(entry.bone_buffer),
+            );
             w.set(child, MultiMesh3D::index(), full);
             entry.extra_view = Some((child, extra));
         }
@@ -1464,8 +1579,8 @@ impl AnimState {
         self.entries.contains_key(&e)
     }
 
-    /// Look-driver bones (head, neck) of the entity's skinned model: "Bip01
-    /// Head" + parent "Bip01 Neck". No entry/bones — `None` (a prop without a
+    /// Look-driver bones (head, neck) of the entity's skinned model: biped
+    /// head and its parent. No entry/bones — `None` (a prop without a
     /// head gets no look pose).
     pub fn look_bones(&self, e: EntityId) -> Option<(u32, u32)> {
         let key = &self.entries.get(&e)?.key;
@@ -1558,6 +1673,63 @@ impl AnimState {
         self.models.get(key)?.upper_mask
     }
 
+    /// Mouth/lip-sync layer for entity `e` from its model's bone controller
+    /// (`index == 4`, the engine's mouth slot — a ZR jaw controller on
+    /// scientist/barney, XR on gman): one additive local rotation on the
+    /// controller's joint, mapped linearly from `open` over the controller's
+    /// `start..end` exactly as GoldSrc maps the mouth byte. Idempotent
+    /// read-modify-write of the entity's `PoseOverride`: entries of other
+    /// drivers (other joints) are preserved, our previous delta is replaced.
+    /// `open <= 0` (or a NaN one) removes our delta; models without a mouth
+    /// controller and entities without a skinned entry (call after
+    /// [`ensure_entity`]) are no-ops.
+    pub fn mouth(&self, api: &EngineApi, e: EntityId, open: f32) {
+        let Some(entry) = self.entries.get(&e) else {
+            return;
+        };
+        let Some(model) = self.models.get(&entry.key) else {
+            return;
+        };
+        let Some(mouth) = model.mouth.as_ref() else {
+            return;
+        };
+        let pose_id = PoseOverride::index();
+        let mut layer = api
+            .client_world
+            .get::<PoseOverride>(e, pose_id)
+            .unwrap_or_default();
+        let removed = remove_joint_entries(&mut layer, mouth.joint);
+        if open > 0.0 {
+            // Z is the outermost Euler rotation: its delta is independent of
+            // the playing clip. Only X/Y need the jaw's current orientation.
+            let mut angles = mouth.base;
+            if mouth.channel != 2 {
+                if let Some(player) = api
+                    .client_world
+                    .get::<AnimationPlayer>(e, AnimationPlayer::index())
+                {
+                    if let Some(seq) = model.mdl.sequences.get(player.clip as usize) {
+                        let frame =
+                            ((player.time * seq.fps) as u32).min(seq.numframes.saturating_sub(1));
+                        let joint = mouth.joint as usize;
+                        let v = sample_bone_value(
+                            &model.data,
+                            seq,
+                            &model.mdl.bones[joint],
+                            joint,
+                            frame,
+                        );
+                        angles = [v[3], v[4], v[5]];
+                    }
+                }
+            }
+            layer.push(mouth.joint, mouth_delta(mouth, open, angles), 1.0);
+        } else if !removed {
+            return; // nothing of ours on the layer — skip the write
+        }
+        api.client_world.set(e, pose_id, layer);
+    }
+
     /// Joint mask for an explicit bone-name list (case-insensitive), bit `i`
     /// per matching bone in skeleton order — the same caller-joint order as
     /// [`Self::upper_mask`]. `None` — no entry or no name matched.
@@ -1588,6 +1760,7 @@ impl AnimState {
             free_model(api, model);
         }
         self.warned_sequence.clear();
+        self.warned_gait.clear();
     }
 
     /// Stream-out/destroy: the client SDK has no OnRemove observer, so entries
@@ -1659,6 +1832,7 @@ pub fn ensure_entity(
 ) -> bool {
     let w = &api.client_world;
     let mm_id = MultiMesh3D::index();
+    let pose_id = PoseOverride::index();
     let (skinned_mesh_id, anim_player_id, mesh_aux_id) = (
         SkinnedMesh3D::index(),
         AnimationPlayer::index(),
@@ -1674,7 +1848,11 @@ pub fn ensure_entity(
             if !mask_changed && !overrides_changed {
                 return true;
             }
-            let Some(visual) = anim.models.get_mut(&entry.key).and_then(|m| m.visual.as_mut()) else {
+            let Some(visual) = anim
+                .models
+                .get_mut(&entry.key)
+                .and_then(|m| m.visual.as_mut())
+            else {
                 return false;
             };
             let new_groups = if overrides_changed {
@@ -1717,7 +1895,21 @@ pub fn ensure_entity(
             return true;
         }
         // Model (or player_frame variant) changed — rebuild (different
-        // mesh/groups/skeleton).
+        // mesh/groups/skeleton). The old model's mouth delta lives on its own
+        // joint: clear it before the rebuild, or a bone-index reuse across
+        // models would inherit it.
+        let old_mouth = anim
+            .models
+            .get(&anim.entries[&e].key)
+            .and_then(|m| m.mouth.as_ref())
+            .map(|m| m.joint);
+        if let Some(joint) = old_mouth {
+            if let Some(mut layer) = w.get::<PoseOverride>(e, pose_id) {
+                if remove_joint_entries(&mut layer, joint) {
+                    w.set(e, pose_id, layer);
+                }
+            }
+        }
         anim.drop_entry(api, e);
     }
     let Some(model) = ensure_model(api, anim, path, player_frame) else {
@@ -1726,7 +1918,14 @@ pub fn ensure_entity(
     // The model visual (ONE per model) is built lazily; empty tables =
     // poisoned build — not rebuilt every frame.
     if model.visual.is_none() {
-        match build_model_visual(api, tex_uploaded, path, &model.mdl, player_frame) {
+        match build_model_visual(
+            api,
+            tex_uploaded,
+            path,
+            &model.mdl,
+            &model.data,
+            player_frame,
+        ) {
             Ok(visual) => {
                 model.visual = Some(visual);
             }
@@ -1777,6 +1976,10 @@ pub fn ensure_entity(
             override_groups,
             extra_view: None,
             last_sequence: None,
+            last_gait: None,
+            gait_weight: 0.0,
+            gait_speed: 0.0,
+            gait_motion: None,
         },
     );
     true
@@ -1792,7 +1995,20 @@ pub fn ensure_entity(
 ///
 /// `skip` excludes entities whose playback the caller drives itself (e.g. a
 /// client animation graph) — they are not touched, so there is no same-frame
-/// competing write to the base clip.
+/// competing write to the base clip. That includes the gait: a skipped
+/// entity's driver owns `AnimationPlayer.upper` too.
+///
+/// The gait (`StudioAnim.gait_sequence`, hot like the sequence) rides the
+/// same snapshot: it plays the gait clip on `AnimationPlayer.upper[0]` over
+/// the model's lower-body joints (the leg subtrees; the root/pelvis
+/// ancestors and the spine chain stay with the base clip), ramped in over
+/// [`GAIT_FADE_SECONDS`]. `0` = absent — the layer weight decays back to 0
+/// and the legs stay on the base clip, i.e. the non-gait behaviour exactly.
+/// While a gait is up, the layer's rate clocks the cycle by distance —
+/// plane speed ÷ the gait's `linearmovement.x` stride, the speed measured
+/// from the entity's interpolated transform (the legacy
+/// `gaitframe += movement/linearmovement`), so the feet match the actual
+/// displacement at any speed.
 pub fn sync_sequences(
     api: &EngineApi,
     anim: &mut AnimState,
@@ -1806,17 +2022,17 @@ pub fn sync_sequences(
         return;
     }
     // Snapshot the sequences before mutating (hot component).
-    let snapshot: Vec<(EntityId, u32)> = anim
+    let snapshot: Vec<(EntityId, u32, u32)> = anim
         .entries
         .keys()
         .copied()
         .filter(|&e| !skip(e))
         .filter_map(|e| {
             w.get::<StudioAnim>(e, studio_anim_id)
-                .map(|s| (e, s.sequence))
+                .map(|s| (e, s.sequence, s.gait_sequence))
         })
         .collect();
-    for (e, sequence) in snapshot.iter().copied() {
+    for (e, sequence, _) in snapshot.iter().copied() {
         let Some(entry) = anim.entries.get_mut(&e) else {
             continue;
         };
@@ -1875,6 +2091,102 @@ pub fn sync_sequences(
             w.set(e, anim_player_id, player);
         }
     }
+
+    // Gait pass — every frame, even when the replicated indices are
+    // unchanged: the stride clock follows the client-measured plane speed
+    // and the leg-state weight ramps over GAIT_FADE_SECONDS. (The engine
+    // advances layer clocks itself; only weight/rate/clip are game-owned.)
+    let transform_id = TransformComponent::index();
+    let time = api.client.scene_time();
+    for (e, _, gait) in snapshot.iter().copied() {
+        let Some(entry) = anim.entries.get_mut(&e) else {
+            continue;
+        };
+        if gait == 0 && entry.gait_weight == 0.0 {
+            entry.last_gait = None;
+            entry.gait_motion = None;
+            continue;
+        }
+        let key = &entry.key;
+        let Some(model) = anim.models.get(key) else {
+            continue;
+        };
+        let Some(position) = w
+            .get::<TransformComponent>(e, transform_id)
+            .map(|t| t.position.to_array())
+        else {
+            continue;
+        };
+        // Accumulate sub-240 Hz windows instead of discarding every sample
+        // on a fast client. A scene-time discontinuity starts a new window.
+        let mut dt = 0.0;
+        if let Some((start, previous)) = entry.gait_motion {
+            let elapsed = time - start;
+            if let Some(speed) = gait_speed(previous, position, elapsed) {
+                entry.gait_speed = speed;
+                dt = elapsed;
+            } else if (0.0..GAIT_DT_MIN).contains(&elapsed) && entry.last_gait == Some(gait) {
+                continue;
+            }
+        }
+        entry.gait_motion = Some((time, position));
+        let want = model.lower_mask.and_then(|mask| {
+            gait_layer(gait, entry.gait_speed, &model.clips, &model.mdl.sequences)
+                .map(|layer| (mask, layer))
+        });
+        let target = u32::from(want.is_some()) as f32;
+        let step = (dt / GAIT_FADE_SECONDS).min(1.0);
+        entry.gait_weight += (target - entry.gait_weight).clamp(-step, step);
+        let Some(mut player) = w.get::<AnimationPlayer>(e, anim_player_id) else {
+            continue;
+        };
+        let layer = &mut player.upper[GAIT_LAYER];
+        let mut dirty = false;
+        if let Some((mask, (clip, loop_mode, rate))) = want {
+            if entry.last_gait != Some(gait) {
+                // (Re-)select the gait clip: restart the cycle, drive the
+                // leg mask, fade in from weight 0.
+                layer.clip = clip;
+                layer.loop_mode = loop_mode;
+                layer.joints = mask;
+                layer.time = 0.0;
+                dirty = true;
+            }
+            if (layer.rate - rate).abs() > 1e-3 {
+                layer.rate = rate;
+                dirty = true;
+            }
+        } else if gait != 0 && entry.last_gait != Some(gait) {
+            // The model cannot play this gait — say why, once per model.
+            if anim.warned_gait.insert(key.0.clone()) {
+                if model.lower_mask.is_none() {
+                    log::warn!(
+                        "[gold-mdl] studio anim '{}': gait sequence {gait} ignored — \
+                         no biped leg mask",
+                        key.0
+                    );
+                } else {
+                    log::warn!(
+                        "[gold-mdl] studio anim '{}': gait sequence {gait} not playable \
+                         ({} in file) — the legs stay on the base clip",
+                        key.0,
+                        model.mdl.sequences.len()
+                    );
+                }
+            }
+        }
+        // The ramp writes only while it moves; at rest the layer sits
+        // unchanged (weight 0 skips the layer in the engine entirely).
+        let weight = gait_layer_weight(entry.gait_weight);
+        if (layer.weight - weight).abs() > 1e-3 {
+            layer.weight = weight;
+            dirty = true;
+        }
+        if dirty {
+            w.set(e, anim_player_id, player);
+        }
+        entry.last_gait = Some(gait);
+    }
 }
 
 /// Model from the cache, built on first access. An error is cached as a
@@ -1904,6 +2216,7 @@ fn ensure_model<'a>(
                         mdl: MdlAnim {
                             inverse_bind: None,
                             bones: Vec::new(),
+                            controllers: Vec::new(),
                             sequences: Vec::new(),
                             skins: Vec::new(),
                             bodyparts: Vec::new(),
@@ -1914,9 +2227,11 @@ fn ensure_model<'a>(
                         },
                         data: Vec::new(),
                         head_neck: None,
+                        mouth: None,
                         yaw: None,
                         sockets: Box::default(),
                         upper_mask: None,
+                        lower_mask: None,
                         visual: None,
                         refs: 0,
                     },
@@ -1995,11 +2310,107 @@ fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// Look-driver bones: "Bip01 Head" and its parent ("Bip01 Neck") by parsed
-/// names. No head/parent — `None` (no look pose on the model). Bone order =
-/// skeleton joints.
+/// Mouth-driver joint of a model: the bone-controller entry at slot
+/// [`MOUTH_CONTROLLER_SLOT`] whose type carries a rotation bit, converted to
+/// what [`AnimState::mouth`] needs — the engine joint (MDL bone order) and
+/// the local-rotation delta the controller maps `open` into.
+struct MouthJoint {
+    /// Engine joint index (MDL bone order).
+    joint: u32,
+    /// Rotation Euler channel of the controller's type bit (XR→0, YR→1,
+    /// ZR→2 — the engine's X/Y/Z precedence).
+    channel: usize,
+    /// Controller value at `open` 0 / 1, file units (degrees).
+    start: f32,
+    end: f32,
+    /// Rest rotation for entities without an active clip.
+    base: [f32; 3],
+}
+
+/// Mouth driver of the model: the first bone controller at slot 4 whose type
+/// carries a rotation bit (XR/YR/ZR), converted per [`MouthJoint`]. Slot
+/// 0..3 entries (e.g. the head aim controller on scientist/barney/gman) are
+/// user drivers, not the mouth. `None` — the model has no mouth-driven
+/// joint.
+fn mouth_joint(mdl: &MdlAnim) -> Option<MouthJoint> {
+    let (ctrl, channel) = mdl
+        .controllers
+        .iter()
+        .filter(|&c| c.index == MOUTH_CONTROLLER_SLOT && (c.bone as usize) < mdl.bones.len())
+        .find_map(|c| {
+            let channel = [(STUDIO_XR, 0usize), (STUDIO_YR, 1), (STUDIO_ZR, 2)]
+                .iter()
+                .find_map(|&(bit, ch)| (c.type_bits & bit != 0).then_some(ch))?;
+            Some((c, channel))
+        })?;
+    let base = {
+        let value = &mdl.bones[ctrl.bone as usize].value;
+        [value[3], value[4], value[5]]
+    };
+    Some(MouthJoint {
+        joint: ctrl.bone,
+        channel,
+        start: ctrl.start,
+        end: ctrl.end,
+        base,
+    })
+}
+
+/// `PoseOverride` left-multiplies the sampled rotation. In Z·Y·X order,
+/// rotate the controller axis by just the factors to its left.
+fn mouth_delta(mouth: &MouthJoint, open: f32, angles: [f32; 3]) -> Quat {
+    let value = mouth.start + (mouth.end - mouth.start) * open.clamp(0.0, 1.0);
+    let axis = match mouth.channel {
+        0 => Quat::from_rotation_z(angles[2]) * (Quat::from_rotation_y(angles[1]) * Vec3::X),
+        1 => Quat::from_rotation_z(angles[2]) * Vec3::Y,
+        _ => Vec3::Z,
+    };
+    Quat::from_axis_angle(axis, value.to_radians())
+}
+
+/// Drop every layer entry targeting `joint` (compacting the array); `true` —
+/// something was dropped.
+fn remove_joint_entries(layer: &mut PoseOverride, joint: u32) -> bool {
+    let count = (layer.count as usize).min(layer.entries.len());
+    let mut kept = 0;
+    for i in 0..count {
+        if layer.entries[i].bone != joint {
+            layer.entries[kept] = layer.entries[i];
+            kept += 1;
+        }
+    }
+    if kept == count {
+        return false;
+    }
+    layer.count = kept as u32;
+    true
+}
+
+/// The numeric suffix identifies a biped instance, not a joint type.
+/// Match the complete role so "Spine1" cannot stand in for "Spine".
+fn biped_joint(bones: &[MdlBone], role: &str) -> Option<usize> {
+    bones.iter().position(|bone| {
+        let Some((prefix, name)) = bone.name.split_once(' ') else {
+            return false;
+        };
+        let prefix = prefix.as_bytes();
+        name.eq_ignore_ascii_case(role)
+            && prefix.len() > 3
+            && prefix[..3].eq_ignore_ascii_case(b"bip")
+            && prefix[3..].iter().all(u8::is_ascii_digit)
+    })
+}
+
+fn biped_legs(bones: &[MdlBone]) -> Option<[usize; 2]> {
+    let left = biped_joint(bones, "L Leg").or_else(|| biped_joint(bones, "L Thigh"))?;
+    let right = biped_joint(bones, "R Leg").or_else(|| biped_joint(bones, "R Thigh"))?;
+    let pelvis = bones[left].parent;
+    (pelvis >= 0 && pelvis == bones[right].parent).then_some([left, right])
+}
+
+/// Look-driver bones: the biped head and its parent, in skeleton order.
 fn head_neck_bones(bones: &[MdlBone]) -> Option<(u32, u32)> {
-    let head = bones.iter().position(|b| b.name == "Bip01 Head")?;
+    let head = biped_joint(bones, "Head")?;
     let parent = bones[head].parent;
     (parent >= 0).then_some((head as u32, parent as u32))
 }
@@ -2104,20 +2515,15 @@ fn posed_look_joints_at(
 /// the spine does not hang off the pelvis / a degenerate axis). Bone order =
 /// skeleton joints.
 fn torso_yaw_bones(bones: &[MdlBone]) -> Option<YawBones> {
-    let find = |n: &str| bones.iter().position(|b| b.name.eq_ignore_ascii_case(n));
-    let head = find("Bip01 Head")?;
+    let head = biped_joint(bones, "Head")?;
     let neck = bones[head].parent;
     if neck < 0 {
         return None;
     }
     let neck = neck as usize;
     // The pelvis roots both legs: their (common) parent.
-    let (l, r) = (find("Bip01 L Leg")?, find("Bip01 R Leg")?);
-    let (lp, rp) = (bones[l].parent, bones[r].parent);
-    if lp < 0 || lp != rp {
-        return None;
-    }
-    let pelvis = lp as usize;
+    let [left, _] = biped_legs(bones)?;
+    let pelvis = bones[left].parent as usize;
     // Chain: walk up from the neck's parent to the pelvis (inclusive), then
     // flip to root→head order. A hierarchy that never reaches the pelvis is
     // not the biped shape we drive.
@@ -2164,7 +2570,7 @@ fn build_model(
     player_frame: bool,
     socket_joints: &[&str],
 ) -> Result<ModelAnim, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read: {e}"))?;
+    let bytes = gold_mdl_common::read_studio(path)?;
     let label = std::path::Path::new(path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -2181,6 +2587,8 @@ fn build_model(
     let head_neck = head_neck_bones(&mdl.bones);
     let yaw = torso_yaw_bones(&mdl.bones);
     let upper_mask = upper_body_mask(&mdl.bones);
+    let lower_mask = lower_body_mask(&mdl.bones, upper_mask);
+    let mouth = mouth_joint(&mdl);
     let parents: Vec<i16> = mdl.bones.iter().map(|b| b.parent).collect();
     let elements = joints.div_ceil(4);
     let mut rest_soa = vec![0.0f32; elements * 40];
@@ -2269,9 +2677,11 @@ fn build_model(
         mdl,
         data: bytes,
         head_neck,
+        mouth,
         yaw,
         sockets,
         upper_mask,
+        lower_mask,
         visual: None,
         refs: 0,
     })
@@ -2316,7 +2726,7 @@ pub struct StaticAttachment {
 }
 
 pub fn static_attachment(path: &str, index: usize) -> Result<StaticAttachment, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = gold_mdl_common::read_studio(path)?;
     let attachment = gold_mdl_common::read_attachment(&bytes, index)?
         .ok_or_else(|| format!("missing attachment {index}"))?;
     let mdl = parse_mdl_anim(&bytes, path)?;
@@ -2345,20 +2755,20 @@ pub fn static_attachment(path: &str, index: usize) -> Result<StaticAttachment, S
 /// ± 2·diagonal, 1:1 with the old skinned path: the pose pushes vertices
 /// outside the rest-AABB, and the engine culling only sees these bounds).
 /// Masks per (body, skin) ± FP bodyparts are computed lazily in
-/// [`StudioVisual`]. RGBA textures are decoded by `gold_mdl_common::load`
-/// (the same path as the static render).
+/// [`StudioVisual`]. Reuse the model bytes already loaded for animation.
 fn build_model_visual(
     api: &EngineApi,
     tex_uploaded: &mut HashSet<String>,
     path: &str,
     mdl: &MdlAnim,
+    data: &[u8],
     player_frame: bool,
 ) -> Result<SkinnedVisual, String> {
     if mdl.skins.is_empty() {
         return Err("empty skin table".into());
     }
     // RGBA texture decode — the same gold_mdl_common path as the static path.
-    let static_data = gold_mdl_common::load(path)?;
+    let textures = gold_mdl_common::decode_textures(data, path)?;
 
     // player_frame: the frame bake into the geometry ([-y, x, z]; the lift
     // lives in the clip root keys) — consistent with the rest/clip
@@ -2479,7 +2889,7 @@ fn build_model_visual(
                         let skinref = mesh.skinref.min(row.len().saturating_sub(1));
                         let tex_i = row[skinref] as usize;
                         let tex_uri = format!("mdl://{path}#tex:{tex_i}");
-                        let Some(tex) = static_data.textures.get(tex_i) else {
+                        let Some(tex) = textures.get(tex_i) else {
                             return Err(format!("part texture {tex_i} out of range"));
                         };
                         if tex_uploaded.insert(tex_uri.clone()) {
@@ -2572,21 +2982,15 @@ fn build_model_visual(
     })
 }
 
-/// "Upper body" mask: the subtree of "Bip01 Spine" (spine chain, arms, neck,
-/// head) — what the aim overlay drives; the legs stay with the base clip.
-/// `None` — no spine (not a biped). Parents come before children in MDL
-/// order, so one pass suffices.
-fn upper_body_mask(bones: &[MdlBone]) -> Option<[u64; 4]> {
-    let spine = bones
-        .iter()
-        .position(|b| b.name.eq_ignore_ascii_case("Bip01 Spine"))?;
+/// Parents come before children in MDL order, so one pass suffices.
+fn subtree_mask(bones: &[MdlBone], roots: &[usize]) -> [u64; 4] {
     let mut mask = [0u64; 4];
     for (i, bone) in bones.iter().enumerate() {
         if i >= 256 {
             break;
         }
         let parent = bone.parent;
-        let covered = i == spine
+        let covered = roots.contains(&i)
             || (parent >= 0
                 && (parent as usize) < i
                 && (mask[parent as usize / 64] >> (parent as usize % 64)) & 1 == 1);
@@ -2594,7 +2998,98 @@ fn upper_body_mask(bones: &[MdlBone]) -> Option<[u64; 4]> {
             mask[i / 64] |= 1u64 << (i % 64);
         }
     }
-    Some(mask)
+    mask
+}
+
+/// The aim overlay drives the spine subtree, including arms, neck and head.
+fn upper_body_mask(bones: &[MdlBone]) -> Option<[u64; 4]> {
+    Some(subtree_mask(bones, &[biped_joint(bones, "Spine")?]))
+}
+
+// --- gait (lower-body locomotion overlay) -----------------------------------
+
+/// Leave the pelvis, torso and hip-mounted equipment on the base clip.
+fn lower_body_mask(bones: &[MdlBone], upper: Option<[u64; 4]>) -> Option<[u64; 4]> {
+    let upper = upper?;
+    let roots = biped_legs(bones)?;
+    if roots.iter().any(|&i| i >= 256) {
+        return None;
+    }
+    let legs = subtree_mask(bones, &roots);
+    legs.iter()
+        .zip(upper)
+        .all(|(l, u)| l & u == 0)
+        .then_some(legs)
+}
+
+/// Plane speed (XY; Z is up) over one stride-clock window. `None` — the
+/// window is unusable ([`GAIT_DT_MIN`]..[`GAIT_DT_MAX`], NaN-safe): hold the
+/// previous rate and freeze the ramp.
+fn gait_speed(prev: [f32; 3], now: [f32; 3], dt: f32) -> Option<f32> {
+    if !(GAIT_DT_MIN..=GAIT_DT_MAX).contains(&dt) {
+        return None;
+    }
+    let dx = now[0] - prev[0];
+    let dy = now[1] - prev[1];
+    Some((dx * dx + dy * dy).sqrt() / dt)
+}
+
+/// The gait layer for replicated index `gait` at plane `speed`:
+/// `(clip index, loop mode, stride rate)`. `None` — layer off: `0` = absent
+/// (preserve the non-gait behaviour), or the index is out of range / its
+/// clip failed to build (the caller warns once; the legs stay on the base
+/// clip). The rate clocks the cycle by distance — plane speed ÷ the
+/// sequence's `linearmovement.x` stride, clamped at [`GAIT_SPEED_MAX`]; a
+/// gait without an authored path length plays at the authored fps. The rate
+/// is quantized to 1/128 (<0.4% clock jitter — invisible) so replicated
+/// speed noise does not rewrite the player every frame.
+fn gait_layer(
+    gait: u32,
+    speed: f32,
+    clips: &[(u32, bool)],
+    sequences: &[MdlSeq],
+) -> Option<(u8, u8, f32)> {
+    if gait == 0 {
+        return None;
+    }
+    let idx = gait as usize;
+    if idx >= u8::MAX as usize {
+        return None;
+    }
+    let (&(handle, looping), seq) = clips.get(idx).zip(sequences.get(idx))?;
+    if handle == 0 {
+        return None;
+    }
+    let rate = if seq.stride > 0.0 {
+        // The engine clock is in seconds, not cycles. Loop exporters
+        // duplicate the first frame at the end (see build_clip_keys).
+        let frames = seq.numframes.saturating_sub(u32::from(looping)).max(1);
+        let duration = frames as f32 / seq.fps;
+        (speed.min(GAIT_SPEED_MAX) * duration / seq.stride * 128.0).round() / 128.0
+    } else {
+        1.0
+    };
+    Some((
+        idx as u8,
+        if looping {
+            AnimLoopMode::Loop as u8
+        } else {
+            AnimLoopMode::Once as u8
+        },
+        rate,
+    ))
+}
+
+/// Perceived leg blend `p` (0..1, the ramped [`AnimEntry::gait_weight`]) →
+/// engine layer weight. The engine normalizes each joint's blend as
+/// `weight / (1 + weight)`, so a linear ramp in the raw weight would flash
+/// through its whole visible range in the first frames; this maps the linear
+/// ramp onto the normalized blend (`weight/(1+weight) == p·k/(1+k)`),
+/// saturating at [`GAIT_LAYER_WEIGHT`].
+fn gait_layer_weight(p: f32) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    let k = GAIT_LAYER_WEIGHT;
+    p * k / (1.0 + k - p * k)
 }
 
 #[cfg(test)]
@@ -2689,7 +3184,28 @@ mod tests {
 
     fn read_mdl(rel: &str) -> Option<Vec<u8>> {
         let path = gamedir()?.join(rel);
-        std::fs::read(&path).ok()
+        // The model is optional, but a missing or broken sequence group isn't.
+        path.is_file()
+            .then(|| gold_mdl_common::read_studio(path).expect(rel))
+    }
+
+    #[test]
+    fn static_casing_has_a_finite_pose_without_an_authored_clock() {
+        let Some(mut bytes) = read_mdl("models/shotgunshell.mdl") else {
+            return;
+        };
+        let mdl = parse_mdl_anim(&bytes, "casing").unwrap();
+        let (duration, _, keys) = build_clip_keys(&mdl, &bytes, 0).unwrap();
+        assert!(duration.is_finite() && duration > 0.);
+        assert!(!keys.is_empty() && keys.iter().all(|v| v.is_finite()));
+        let model =
+            gold_mdl_common::load(gamedir().unwrap().join("models/shotgunshell.mdl")).unwrap();
+        assert!(!model.parts.is_empty());
+        let seq = u32::from_le_bytes(bytes[HDR_SEQ_INDEX..HDR_SEQ_INDEX + 4].try_into().unwrap())
+            as usize;
+        bytes[seq + 32..seq + 36].copy_from_slice(&0f32.to_le_bytes());
+        bytes[seq + 56..seq + 60].copy_from_slice(&2u32.to_le_bytes());
+        assert!(parse_mdl_anim(&bytes, "invalid animation").is_err());
     }
 
     /// Real nikita.mdl — the player model (player_frame is the subject of the
@@ -2713,6 +3229,201 @@ mod tests {
         let bytes = read_mdl("models/standfan.mdl")?;
         let mdl = parse_mdl_anim(&bytes, "standfan.mdl").expect("parse standfan.mdl");
         Some((mdl, bytes))
+    }
+
+    fn test_bone(name: &str, parent: i16) -> MdlBone {
+        let value = [1.0, 2.0, 3.0, 0.1, 0.2, 0.3];
+        MdlBone {
+            name: name.into(),
+            parent,
+            value,
+            scale: [0.0; 6],
+            rest_local: bone_local_matrix(&value),
+            rest_quat: angle_quaternion([value[3], value[4], value[5]]),
+            world: bone_local_matrix(&value),
+        }
+    }
+
+    /// One-bone rig for the mouth-extraction unit tests.
+    fn mouth_rig() -> MdlAnim {
+        MdlAnim {
+            inverse_bind: None,
+            bones: vec![test_bone("Bone01", -1)],
+            controllers: Vec::new(),
+            sequences: Vec::new(),
+            skins: Vec::new(),
+            bodyparts: Vec::new(),
+            tex_sizes: Vec::new(),
+            tex_flags: Vec::new(),
+            root_z_lift: 0.0,
+            root_canon: false,
+        }
+    }
+
+    fn quat_close(a: [f32; 4], b: [f32; 4], eps: f32) -> bool {
+        // Allow the double-cover sign flip.
+        a.iter().zip(b).all(|(x, y)| (*x - y).abs() < eps)
+            || a.iter().zip(b).all(|(x, y)| (*x + y).abs() < eps)
+    }
+
+    /// The mouth delta composes exactly — `delta ∘ AQ(base) = AQ(base + value
+    /// on the controller's channel)` for every channel (the GoldSrc Euler
+    /// composition is NOT the plain axis product, so a wrong multiplication
+    /// order or a radian slip diverges on a non-trivial base), 0 maps to the
+    /// identity and out-of-range `open` clamps.
+    #[test]
+    fn mouth_delta_maps_open_and_composes_exactly() {
+        for (channel, end_deg) in [(0usize, 30.0f32), (1, 45.0), (2, 20.0)] {
+            let base = [0.1, -0.2, 0.3];
+            let q = angle_quaternion(base);
+            let mouth = MouthJoint {
+                joint: 7,
+                channel,
+                start: 0.0,
+                end: end_deg,
+                base,
+            };
+            // open 0 (and clamped negatives) → identity: sampled pose untouched.
+            for open in [0.0, -1.0] {
+                let composed = quat_mul(mouth_delta(&mouth, open, base).to_array(), q);
+                assert!(
+                    quat_close(composed, q, 1e-6),
+                    "open {open} ch{channel} not identity"
+                );
+            }
+            // open 1 → exactly the controller's end value, open 0.5 → half.
+            for (open, deg) in [(1.0, end_deg), (0.5, end_deg / 2.0), (4.0, end_deg)] {
+                let mut adjusted = base;
+                adjusted[channel] += deg.to_radians();
+                let composed = quat_mul(mouth_delta(&mouth, open, base).to_array(), q);
+                assert!(
+                    quat_close(composed, angle_quaternion(adjusted), 1e-5),
+                    "open {open} ch{channel}"
+                );
+            }
+        }
+    }
+
+    /// The mouth driver is the slot-4 bone controller with a rotation type
+    /// (XR→channel 0, YR→1, ZR→2); controller-byte slots (0..3) and
+    /// position/absent types never become the mouth; a bad bone is skipped.
+    #[test]
+    fn mouth_joint_picks_the_slot4_rotation_controller() {
+        let mut mdl = mouth_rig();
+        mdl.controllers = vec![
+            MdlBoneController {
+                bone: 0,
+                type_bits: STUDIO_XR,
+                start: -60.0,
+                end: 60.0,
+                index: 0, // head aim — a user slot, not the mouth
+            },
+            MdlBoneController {
+                bone: 0,
+                type_bits: STUDIO_ZR,
+                start: 0.0,
+                end: 20.0,
+                index: 4,
+            },
+        ];
+        let mouth = mouth_joint(&mdl).expect("ZR at slot 4");
+        assert_eq!(mouth.joint, 0);
+        assert_eq!(mouth.channel, 2);
+        assert_eq!((mouth.start, mouth.end), (0.0, 20.0));
+        assert_eq!(mouth.base, [0.1, 0.2, 0.3]);
+
+        // gman's mouth is XR (channel 0), a YR mouth would be channel 1.
+        mdl.controllers[1].type_bits = STUDIO_XR;
+        assert_eq!(mouth_joint(&mdl).unwrap().channel, 0);
+        mdl.controllers[1].type_bits = STUDIO_YR;
+        assert_eq!(mouth_joint(&mdl).unwrap().channel, 1);
+
+        // A position type / no rotation bit at slot 4 is no mouth driver.
+        mdl.controllers[1].type_bits = 0x0001; // STUDIO_X: a translation
+        assert!(mouth_joint(&mdl).is_none());
+        // Moving the only rotation controller to a user slot clears it too.
+        mdl.controllers[1].type_bits = STUDIO_XR;
+        mdl.controllers[1].index = 0;
+        assert!(mouth_joint(&mdl).is_none());
+        // An out-of-range bone is skipped instead of panicking.
+        mdl.controllers[1].index = 4;
+        mdl.controllers[1].bone = 9;
+        assert!(mouth_joint(&mdl).is_none());
+    }
+
+    /// The canonical GoldSrc talk models: scientist/barney drive the jaw with
+    /// a slot-4 ZR controller (0..20° / 0..45°), gman with XR (0..30°); the
+    /// head aim controller (slot 0, XR ±60°) exists in the same table and is
+    /// correctly NOT the mouth. The extracted delta composes to the exact
+    /// controller pose on top of the clip's own animated jaw channels.
+    #[test]
+    fn real_mouth_models_extract_the_jaw_controller() {
+        let cases = [
+            ("models/scientist.mdl", "Bone01", 2usize, 20.0f32),
+            ("models/barney.mdl", "Bone05", 2, 45.0),
+            ("models/gman.mdl", "Dummy25", 0, 30.0),
+        ];
+        let mut checked = 0;
+        for (rel, bone_name, channel, end_deg) in cases {
+            let Some(bytes) = read_mdl(rel) else {
+                continue;
+            };
+            let mdl = parse_mdl_anim(&bytes, rel).expect(rel);
+            checked += 1;
+            let mouth = mouth_joint(&mdl).unwrap_or_else(|| panic!("{rel}: no mouth driver"));
+            let bone = &mdl.bones[mouth.joint as usize];
+            assert_eq!(bone.name, bone_name, "{rel}");
+            assert_eq!(mouth.channel, channel, "{rel}");
+            assert_eq!(mouth.start, 0.0, "{rel}");
+            assert_eq!(mouth.end, end_deg, "{rel}");
+            assert_eq!(
+                mouth.base,
+                [bone.value[3], bone.value[4], bone.value[5]],
+                "{rel}"
+            );
+
+            // The head aim controller (slot 0) sits in the same table.
+            let head = mdl
+                .controllers
+                .iter()
+                .find(|c| c.index == 0)
+                .unwrap_or_else(|| panic!("{rel}: no head controller"));
+            assert_eq!(head.type_bits, STUDIO_XR, "{rel}");
+            assert_ne!(head.bone, mouth.joint, "{rel}");
+
+            let jaw = mouth.joint as usize;
+            for seq in &mdl.sequences {
+                for frame in 0..seq.numframes {
+                    let mut angles = mouth.base;
+                    for (ch, angle) in angles.iter_mut().enumerate() {
+                        if let Some(raw) =
+                            sample_channel(&bytes, seq.animindex, jaw, ch + 3, frame).unwrap()
+                        {
+                            *angle += raw * bone.scale[ch + 3];
+                        }
+                    }
+                    let q = angle_quaternion(angles);
+                    let delta = mouth_delta(&mouth, 1.0, angles);
+                    angles[channel] += end_deg.to_radians();
+                    assert!(
+                        quat_close(
+                            quat_mul(delta.to_array(), q),
+                            angle_quaternion(angles),
+                            1e-5
+                        ),
+                        "{rel} seq '{}' frame {frame}: jaw animation lost",
+                        seq.label
+                    );
+                }
+            }
+        }
+        if checked == 0 {
+            eprintln!("skipping: GOLD_GAMEDIR unset");
+        }
+        // A prop without controllers has no mouth driver.
+        if let Some((fan, _)) = fan_mdl() {
+            assert!(mouth_joint(&fan).is_none());
+        }
     }
 
     /// player_frame measures the legacy player-model frame (lift) and enables
@@ -2969,6 +3680,144 @@ mod tests {
         assert!((find("walk").stride - 56.50).abs() < 0.05, "walk stride");
         assert!((find("crawl").stride - 100.02).abs() < 0.05, "crawl stride");
         assert_eq!(find("idle").stride, 0.0, "idle: cycle in place");
+    }
+
+    /// Lower body = the leg subtrees only: the root/pelvis ancestors stay on
+    /// the base clip (a masked joint moves its whole subtree — masking the
+    /// pelvis would drag the torso after the gait), the spine chain is the
+    /// upper body's.
+    #[test]
+    fn lower_body_mask_drives_legs_not_pelvis_or_torso() {
+        let Some((mdl, _)) = nikita_mdl() else {
+            return;
+        };
+        let upper = upper_body_mask(&mdl.bones).expect("nikita is a biped");
+        let lower = lower_body_mask(&mdl.bones, Some(upper)).expect("legs");
+        let has = |mask: [u64; 4], i: usize| (mask[i / 64] >> (i % 64)) & 1 == 1;
+        assert!(!has(lower, 0), "root stays on the base clip");
+        assert!(!has(lower, 1), "pelvis stays on the base clip");
+        assert!(!has(lower, 2), "Bip01 Spine is upper body");
+        assert!(has(lower, 12), "Bip01 L Leg");
+        assert!(has(lower, 17), "Bip01 R Foot");
+        // The masks never overlap (the base-clip ancestors sit in neither).
+        for i in 0..mdl.bones.len().min(256) {
+            assert!(
+                !has(upper, i) || !has(lower, i),
+                "joint {i} is in both masks"
+            );
+        }
+    }
+
+    #[test]
+    fn gait_respects_numbered_bipeds_and_pelvis_attachments() {
+        let bones = [
+            ("Bip02", -1),
+            ("Bip02 Pelvis", 0),
+            ("Bip02 L Leg", 1),
+            ("Bip02 L Foot", 2),
+            ("Bip02 R Leg", 1),
+            ("Bip02 R Foot", 4),
+            ("Bip02 Spine", 1),
+            ("Bip02 Spine1", 6),
+            ("Holster", 1),
+        ]
+        .map(|(name, parent)| test_bone(name, parent));
+        let upper = upper_body_mask(&bones);
+        assert_eq!(upper, Some([0b1100_0000, 0, 0, 0]));
+        assert_eq!(lower_body_mask(&bones, upper), Some([0b0011_1100, 0, 0, 0]));
+    }
+
+    /// No biped rig (the fan prop) — no upper mask, hence no gait layer.
+    #[test]
+    fn lower_body_mask_needs_a_biped() {
+        let Some((mdl, _)) = fan_mdl() else {
+            return;
+        };
+        assert_eq!(upper_body_mask(&mdl.bones), None);
+        assert_eq!(lower_body_mask(&mdl.bones, None), None);
+    }
+
+    /// Gait layer pick: `0` = absent, unbuilt/out-of-range → off; loop mode
+    /// from the clip's looping flag; the stride clock divides plane speed by
+    /// the sequence's linearmovement stride (teleports clamped); a
+    /// stride-less gait plays at the authored fps.
+    #[test]
+    fn gait_layer_picks_clip_loop_and_stride_rate() {
+        let seq = |stride: f32, looping: bool| MdlSeq {
+            label: "g".into(),
+            fps: 10.0,
+            looping,
+            numframes: 10,
+            stride,
+            animindex: 0,
+        };
+        let clips = [(7, true), (0, false), (9, false), (11, true)];
+        let seqs = [
+            seq(56.5, true),
+            seq(1.0, true),
+            seq(0.0, false),
+            seq(56.5, true),
+        ];
+        assert_eq!(gait_layer(0, 113.0, &clips, &seqs), None, "0 = absent");
+        assert_eq!(
+            gait_layer(1, 113.0, &clips, &seqs),
+            None,
+            "unbuilt clip (handle 0) stays off"
+        );
+        assert_eq!(gait_layer(9, 113.0, &clips, &seqs), None, "out of range");
+        let (clip, mode, rate) = gait_layer(3, 113.0, &clips, &seqs).unwrap();
+        assert_eq!(clip, 3);
+        assert_eq!(mode, AnimLoopMode::Loop as u8);
+        assert!((rate - 1.8).abs() < 0.005, "two 0.9 s cycles per second");
+        let (clip, mode, rate) = gait_layer(2, 60.0, &clips, &seqs).unwrap();
+        assert_eq!(clip, 2);
+        assert_eq!(mode, AnimLoopMode::Once as u8, "non-looping gait");
+        assert_eq!(rate, 1.0, "no authored stride length: authored fps");
+        let (_, _, rate) = gait_layer(3, 5000.0, &clips, &seqs).unwrap();
+        assert!(
+            (rate - GAIT_SPEED_MAX * 0.9 / 56.5).abs() < 0.01,
+            "teleports do not whirl the clock"
+        );
+    }
+
+    /// The stride-clock window: plane motion only; the first pass, hitches
+    /// and scene gaps return `None` (hold rate, freeze ramp).
+    #[test]
+    fn gait_speed_measures_plane_motion_and_drops_bad_windows() {
+        assert_eq!(
+            gait_speed([0.0; 3], [28.0, 0.0, 100.0], 0.25),
+            Some(112.0),
+            "Z motion does not stride"
+        );
+        assert_eq!(
+            gait_speed([0.0; 3], [1.0, 0.0, 0.0], 0.0),
+            None,
+            "zero-length window"
+        );
+        assert_eq!(
+            gait_speed([0.0; 3], [1.0, 0.0, 0.0], -0.1),
+            None,
+            "backwards time"
+        );
+        assert_eq!(
+            gait_speed([0.0; 3], [1.0, 0.0, 0.0], 0.6),
+            None,
+            "hitch / scene gap"
+        );
+    }
+
+    /// The ramp maps onto the engine's normalized per-joint blend
+    /// (`weight/(1+weight)`) linearly in the perceived blend, saturating at
+    /// near-full replacement.
+    #[test]
+    fn gait_weight_ramps_in_perceived_blend() {
+        assert_eq!(gait_layer_weight(0.0), 0.0);
+        assert_eq!(gait_layer_weight(1.0), GAIT_LAYER_WEIGHT);
+        assert!(gait_layer_weight(-0.5) >= 0.0 && gait_layer_weight(1.5) <= GAIT_LAYER_WEIGHT);
+        // Halfway through the ramp is half the perceived leg blend.
+        let full = GAIT_LAYER_WEIGHT / (1.0 + GAIT_LAYER_WEIGHT);
+        let w = gait_layer_weight(0.5);
+        assert!((w / (1.0 + w) - full * 0.5).abs() < 1e-4);
     }
 
     /// "Upper body" mask: the subtree of "Bip01 Spine" (spine chain, arms,

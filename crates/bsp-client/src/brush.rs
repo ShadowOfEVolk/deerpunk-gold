@@ -56,13 +56,13 @@ impl BrushShaderKind {
     }
 }
 
-/// Cached brush materials per (miptex, shader variant, receiver class).
+/// Cached brush materials per (miptex, shader variant, receiver class, opacity).
 /// Drop this cache on every client scene flush, including same-map reconnects:
 /// the host reclaims the handles and may reuse their IDs in the next scene.
 #[derive(Default)]
 pub struct BrushMaterialCache {
     map: Option<String>,
-    mats: HashMap<(String, BrushShaderKind, bool), MaterialHandle>,
+    mats: HashMap<(String, BrushShaderKind, bool, u32), MaterialHandle>,
 }
 
 /// Props JSON of the per-map brush material (`Vec<(String, PropertyValueSer)>`
@@ -131,7 +131,10 @@ pub fn brush_props_json(
                 out.push_str(&format!("[\"{name}\",\"{}\"],", json_escape(uri)));
             }
         }
-        out.push_str(&format!("[\"_SurfaceMaps\",{}],[\"_Relief\",0.025]", sidecars.mask));
+        out.push_str(&format!(
+            "[\"_SurfaceMaps\",{}],[\"_Relief\",0.025]",
+            sidecars.mask
+        ));
     } else {
         out.push_str("[\"_SurfaceMaps\",0],[\"_Relief\",0.025]");
     }
@@ -168,18 +171,16 @@ pub fn ensure_brush_material(
         cache.mats.clear();
         cache.map = None;
     }
-    let key = (texture.to_owned(), kind, movable);
+    let key = (texture.to_owned(), kind, movable, opacity.to_bits());
     if let Some(h) = cache.mats.get(&key) {
         return Some(*h);
     }
     let props = brush_props_json(map_name, texture, visual, opacity, sidecars.get(texture));
-    let handle = api
-        .materials
-        .create(
-            kind.shader_uri(),
-            if movable { "MOVABLE_BRUSH" } else { "" },
-            props.as_bytes(),
-        );
+    let handle = api.materials.create(
+        kind.shader_uri(),
+        if movable { "MOVABLE_BRUSH" } else { "" },
+        props.as_bytes(),
+    );
     if handle == 0 {
         log::error!("[gold-bsp] brush material create failed for texture '{texture}'");
         return None;

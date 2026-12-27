@@ -1,1 +1,7 @@
 /target
+/gamedir/*
+!/gamedir/example/
+/gamedir/example/configs/
+/gamedir/example/logs/
+/gamedir/example/screenshots/
+/gamedir/example/ui/fonts/

@@ -103,6 +103,11 @@ impl WadFile {
         self.textures.get(&name.to_ascii_lowercase())
     }
 
+    /// Lowercase names of successfully decoded textures.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.textures.keys().map(String::as_str)
+    }
+
     pub fn len(&self) -> usize {
         self.textures.len()
     }
@@ -174,11 +179,9 @@ fn decode_miptex(
     // Premultiplied-alpha convention, keeps filtered edges clean; every
     // other texel stays opaque with its palette RGB.
     let masked = name.starts_with('{');
-    let coverage = decals
-        && palette[..255]
-            .iter()
-            .enumerate()
-            .all(|(i, c)| *c == [i as u8; 3]);
+    // Decal editors can write ascending, inverted or quantized preview
+    // ramps. Only a blue key in slot 255 selects regular masked colour.
+    let coverage = decals && palette[255] != [0, 0, 255];
     let mut rgba = Vec::with_capacity(pixels.len() * 4);
     for &idx in pixels {
         if coverage {
@@ -346,6 +349,15 @@ mod tests {
         let wall = decode_miptex(&data, o, "", None, false).unwrap();
         assert_eq!(&wall.rgba[..4], &[0, 0, 0, 255]);
         assert_eq!(&wall.rgba[8..12], &[0; 4]);
+        for i in 0..255 {
+            data[pal + i * 3..pal + i * 3 + 3].fill(255 - i as u8);
+        }
+        let inverted = decode_miptex(&data, o, "", None, true).unwrap();
+        assert_eq!(inverted.rgba, decal.rgba);
+        data[pal + 765..pal + 768].copy_from_slice(&[0, 0, 255]);
+        let keyed = decode_miptex(&data, o, "", None, true).unwrap();
+        assert_eq!(&keyed.rgba[..4], &[255; 4]);
+        assert_eq!(&keyed.rgba[8..12], &[0; 4]);
     }
 
     #[test]

@@ -10,7 +10,12 @@ use crate::records::{
 
 pub fn map_entities(bsp_path: &Path) -> Result<Vec<EntityKv>, String> {
     let data = std::fs::read(bsp_path).map_err(|e| format!("{}: {e}", bsp_path.display()))?;
-    map_entities_from_bytes(&data, &bsp_header(&data)?)
+    entities_from_bytes(&data)
+}
+
+/// [`map_entities`] for a BSP image shared with collision and model readers.
+pub fn entities_from_bytes(data: &[u8]) -> Result<Vec<EntityKv>, String> {
+    map_entities_from_bytes(data, &bsp_header(data)?)
 }
 
 /// [`map_entities`] of an already-read BSP file.
@@ -22,8 +27,15 @@ pub(crate) fn map_entities_from_bytes(
     let bytes = data
         .get(lump.offset as usize..(lump.offset as usize + lump.length as usize))
         .ok_or_else(|| "entities lump out of bounds".to_string())?;
-    let text = std::str::from_utf8(bytes).map_err(|e| format!("entities lump not utf-8: {e}"))?;
-    Ok(bsp_entities::parse_entity_blocks(text))
+    // Legacy editors wrote local 8-bit strings, including in WAD paths.
+    // Preserve byte identity for matching targets if this isn't UTF-8.
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(bsp_entities::parse_entity_blocks(text)),
+        Err(_) => {
+            let text: String = bytes.iter().copied().map(char::from).collect();
+            Ok(bsp_entities::parse_entity_blocks(&text))
+        }
+    }
 }
 
 /// GoldSrc render style of one brush submodel, parsed from the entities

@@ -1,7 +1,8 @@
 //! StudioModel entity components: the `.mdl` path + body/skin + the legacy
 //! player-rig normalization flag (`StudioModel`), and the replicated
-//! sequence index (`StudioAnim`). Registered via `#[game_component]`; the
-//! game re-exports them under its own component crate.
+//! sequence + gait indices (`StudioAnim`). Registered via
+//! `#[game_component]`; the game re-exports them under its own component
+//! crate.
 
 use deerpunk_engine_sdk::{game_component, PrefabFromValue};
 use serde_json::Value;
@@ -117,12 +118,21 @@ impl PrefabFromValue for StudioModel {
     }
 }
 
-/// Index of a studio model's sequence.
+/// Index of a studio model's sequence, plus the independent gait index.
 ///
 /// The server switches the sequence (fan: disabled→idle, enabled→low,
 /// glitched→swing low); the client plays it through the `v1:anim:*` binds.
 /// The index is the order of `mstudioseqdesc_t` in the `.mdl`; hot: a change
 /// must reach the client immediately, without waiting for a spawn.
+///
+/// `gait_sequence` is a second, independent sequence index: the locomotion
+/// cycle the client overlays on the LOWER BODY (the leg subtrees) while
+/// `sequence` keeps driving everything else. The overlay is clocked by
+/// distance — rate = plane speed ÷ the gait's `linearmovement.x` stride, the
+/// speed measured from the entity's interpolated transform — so the feet
+/// match the actual displacement at any speed. `0` = no gait (the default,
+/// and every non-locomotion state): the client leaves the legs on the base
+/// clip and behaves exactly as if the field did not exist.
 #[game_component(both, prefab, layout, name = "StudioAnim")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -130,16 +140,28 @@ pub struct StudioAnim {
     /// Sequence index in the `.mdl` (zero-based, seqdesc order).
     #[layout(prefab, replicate(hot), save)]
     pub sequence: u32,
+    /// Gait (locomotion) sequence index; `0` = absent — no leg overlay.
+    #[layout(prefab, replicate(hot), save)]
+    pub gait_sequence: u32,
 }
 
 impl PrefabFromValue for StudioAnim {
     fn from_prefab_value(value: &Value) -> Self {
-        // Accept both a bare number (`4`) and an object `{ "sequence": 4 }`.
+        // Accept both a bare number (`4`) and an object
+        // `{ "sequence": 4, "gait_sequence": 5 }`; a bare number (or a
+        // missing key) is the main sequence with no gait.
         let sequence = value
             .as_u64()
             .or_else(|| value.get("sequence").and_then(|v| v.as_u64()))
             .unwrap_or(0) as u32;
-        Self { sequence }
+        let gait_sequence = value
+            .get("gait_sequence")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        Self {
+            sequence,
+            gait_sequence,
+        }
     }
 }
 
@@ -156,24 +178,29 @@ mod tests {
             meta.role,
             deerpunk_engine_common::layout_meta::ComponentRole::Replicated
         );
-        assert_eq!(meta.size, 4);
+        assert_eq!(meta.size, 8);
         assert_eq!(meta.align, 4);
-        assert_eq!(meta.fields.len(), 1);
+        assert_eq!(meta.fields.len(), 2);
         assert_eq!(
             std::mem::size_of::<StudioAnim>(),
             meta.size as usize,
             "layout size must match the repr(C) struct"
         );
 
-        let field = &meta.fields[0];
-        assert_eq!(field.name, "sequence");
-        assert_eq!(field.offset, 0);
-        assert_eq!(field.size, 4);
-        assert_eq!(field.wire, WireKind::U32);
-        assert!(field.flags.contains(FieldFlags::PREFAB));
-        assert!(field.flags.contains(FieldFlags::REPLICATE_HOT));
-        assert!(field.flags.contains(FieldFlags::SAVE));
-        assert!(!field.flags.contains(FieldFlags::REPLICATE_COLD));
+        for (index, (name, offset)) in [("sequence", 0), ("gait_sequence", 4)]
+            .into_iter()
+            .enumerate()
+        {
+            let field = &meta.fields[index];
+            assert_eq!(field.name, name);
+            assert_eq!(field.offset, offset);
+            assert_eq!(field.size, 4);
+            assert_eq!(field.wire, WireKind::U32);
+            assert!(field.flags.contains(FieldFlags::PREFAB));
+            assert!(field.flags.contains(FieldFlags::REPLICATE_HOT));
+            assert!(field.flags.contains(FieldFlags::SAVE));
+            assert!(!field.flags.contains(FieldFlags::REPLICATE_COLD));
+        }
     }
 
     #[test]
@@ -191,6 +218,16 @@ mod tests {
             0
         );
         assert_eq!(StudioAnim::default().sequence, 0);
+        // The gait is object-only (a bare number means the main sequence).
+        let both = StudioAnim::from_prefab_value(&serde_json::json!(
+            {"sequence": 2, "gait_sequence": 7}
+        ));
+        assert_eq!(both.sequence, 2);
+        assert_eq!(both.gait_sequence, 7);
+        let gait_only = StudioAnim::from_prefab_value(&serde_json::json!({"gait_sequence": 7}));
+        assert_eq!(gait_only.sequence, 0);
+        assert_eq!(gait_only.gait_sequence, 7);
+        assert_eq!(StudioAnim::default().gait_sequence, 0, "absent = 0");
     }
 
     #[test]

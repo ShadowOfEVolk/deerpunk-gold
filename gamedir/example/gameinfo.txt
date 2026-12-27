@@ -1,0 +1,4 @@
+title "Deerpunk Gold | Railway"
+basedir "valve"
+startmap "c0a0"
+version "1"

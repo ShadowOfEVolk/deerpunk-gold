@@ -1,0 +1,16 @@
+[package]
+name = "gold-ride-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+deerpunk-engine-network = { path = "../../../deerpunk/crates/engine-network" }
+gold-game = { path = "../game" }
+gold-game-client = { path = "../game-client" }
+deerpunk-engine-sdk = { package = "deerpunk-sdk-common", path = "../../../deerpunk/crates/sdk-common" }
+gold-mdl-client = { path = "../mdl-client" }
+log = "0.4"
