@@ -57,14 +57,18 @@ impl Surfaces {
     /// without usable faces is an error.
     pub fn load(bsp_path: &Path) -> Result<Self, String> {
         let data = std::fs::read(bsp_path).map_err(|e| format!("{}: {e}", bsp_path.display()))?;
-        let lumps: [Lump; 15] = bsp_header(&data)?;
-        let planes = lump_table(&data, lumps[LUMP_PLANES], PLANE_SIZE)?;
-        let vertices = lump_table(&data, lumps[LUMP_VERTEXES], 12)?;
-        let texinfos = lump_table(&data, lumps[LUMP_TEXINFO], TEXINFO_SIZE)?;
-        let faces = lump_table(&data, lumps[LUMP_FACES], FACE_SIZE)?;
-        let edges = lump_table(&data, lumps[LUMP_EDGES], 4)?;
-        let surfedges = lump_table(&data, lumps[LUMP_SURFEDGES], 4)?;
-        let miptex_names = parse_miptex_names(tex_lump_bytes(&data, lumps[LUMP_TEXTURES]));
+        Self::from_bytes(&data)
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        let lumps: [Lump; 15] = bsp_header(data)?;
+        let planes = lump_table(data, lumps[LUMP_PLANES], PLANE_SIZE)?;
+        let vertices = lump_table(data, lumps[LUMP_VERTEXES], 12)?;
+        let texinfos = lump_table(data, lumps[LUMP_TEXINFO], TEXINFO_SIZE)?;
+        let faces = lump_table(data, lumps[LUMP_FACES], FACE_SIZE)?;
+        let edges = lump_table(data, lumps[LUMP_EDGES], 4)?;
+        let surfedges = lump_table(data, lumps[LUMP_SURFEDGES], 4)?;
+        let miptex_names = parse_miptex_names(tex_lump_bytes(data, lumps[LUMP_TEXTURES]));
 
         let mut out = Vec::with_capacity(faces.len());
         for face_i in 0..faces.len() {

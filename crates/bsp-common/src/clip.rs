@@ -24,6 +24,23 @@ pub struct HullHit {
 }
 
 impl PlayerHulls {
+    /// Native hulls for the no-BSP sandbox world: one flat floor at z=0,
+    /// open space everywhere above. Planes live in hull-centre space, so
+    /// the standing hull (half height 36) is solid below centre z=36 and
+    /// the crouch hull below z=18; the unexpanded point hull meets the
+    /// floor surface itself so rays and pickups land on it.
+    pub fn flat_floor() -> Self {
+        let floor = |dist: f32| ClipNode {
+            normal: [0., 0., 1.],
+            dist,
+            children: [-1, SOLID],
+        };
+        Self {
+            nodes: vec![floor(36.), floor(18.), floor(0.)],
+            roots: vec![[2, 0, 1]],
+        }
+    }
+
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
         let lumps = bsp_header(data)?;
         let planes = lump_table(data, lumps[LUMP_PLANES], PLANE_SIZE)?;
@@ -282,5 +299,33 @@ mod tests {
         let stand = h.trace(0, [0., 0., 40.], [0., 0., -10.]).unwrap();
         assert_eq!(duck.fraction, stand.fraction);
         assert_eq!(duck.normal, stand.normal);
+    }
+
+    // The native sandbox floor grounds every hull at feet height z=0.
+    #[test]
+    fn flat_floor_stops_each_hull_at_its_own_surface() {
+        let h = PlayerHulls::flat_floor();
+        let drop = [0., 0., 72.];
+        let stand = h.trace(0, drop, [0., 0., -80.]).unwrap();
+        assert!(
+            (stand.fraction * 80. - 36.).abs() < 1e-4,
+            "{}",
+            stand.fraction
+        );
+        assert_eq!(stand.normal, [0., 0., 1.]);
+        let duck = h.trace_duck(0, drop, [0., 0., -80.]).unwrap();
+        assert!(
+            (duck.fraction * 80. - 54.).abs() < 1e-4,
+            "{}",
+            duck.fraction
+        );
+        // The point hull reads the floor surface, not an expanded hull.
+        assert_eq!(h.point_contents(0, [500., -500., 1.]), Some(-1));
+        assert_eq!(h.point_contents(0, [0., 0., -1.]), Some(SOLID));
+        let ray = h
+            .trace_point(0, [10., 10., 4.], [0., 0., -8.])
+            .expect("point hull meets the floor");
+        assert!((ray.fraction - 0.5).abs() < 1e-5, "{}", ray.fraction);
+        assert_eq!(ray.normal, [0., 0., 1.]);
     }
 }

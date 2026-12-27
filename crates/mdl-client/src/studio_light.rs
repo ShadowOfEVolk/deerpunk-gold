@@ -5,7 +5,6 @@
 //! canonical helper shared with the brush lightstyles texture.
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use deerpunk_engine_sdk::EntityId;
 use gold_bsp_common::{LightProbe, WorldLight, STYLE_COUNT};
@@ -68,7 +67,6 @@ struct ProbeRecord {
 
 /// Per-map baked-light state for the studio visuals.
 pub struct StudioLight {
-    loaded_map: Option<String>,
     /// The map's probe sampler; `None` (load failure, not loaded) → every
     /// probe is [`LightProbe::FULLBRIGHT`]. A map without a lighting lump
     /// loads as Ok with constant white.
@@ -85,7 +83,6 @@ pub struct StudioLight {
 impl Default for StudioLight {
     fn default() -> Self {
         Self {
-            loaded_map: None,
             sampler: None,
             entries: HashMap::new(),
             values: [0; STYLE_COUNT],
@@ -94,15 +91,10 @@ impl Default for StudioLight {
 }
 
 impl StudioLight {
-    /// Load the map's sampler once per map (keyed on the map name).
-    /// A load error is a real failure — fullbright fallback.
-    pub fn ensure_loaded(&mut self, map: &str, bsp_path: &Path) {
-        if self.loaded_map.as_deref() == Some(map) {
-            return;
-        }
+    /// Install a sampler prepared from the current scene's map snapshot.
+    pub fn install(&mut self, map: &str, sampler: Result<WorldLight, String>) {
         self.clear();
-        self.loaded_map = Some(map.to_owned());
-        match WorldLight::load(bsp_path) {
+        match sampler {
             Ok(light) => self.sampler = Some(light),
             Err(e) => log::error!(
                 "[gold-mdl] studio light sampler 'maps/{map}.bsp': {e} — fullbright fallback"
@@ -112,7 +104,6 @@ impl StudioLight {
 
     /// Scene flush / map change: the sampler and every cached record die.
     pub fn clear(&mut self) {
-        self.loaded_map = None;
         self.sampler = None;
         self.clear_entries();
     }

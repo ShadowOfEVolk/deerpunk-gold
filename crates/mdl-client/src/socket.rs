@@ -33,7 +33,11 @@ fn rotation_vec(rotation: Quat) -> Vec4 {
 }
 
 fn same_hemisphere(a: Vec4, b: Vec4) -> Vec4 {
-    if a.dot(b) < 0.0 { -b } else { b }
+    if a.dot(b) < 0.0 {
+        -b
+    } else {
+        b
+    }
 }
 
 struct Clip {

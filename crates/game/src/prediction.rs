@@ -398,8 +398,16 @@ pub struct Predictor {
 impl Predictor {
     /// Freshly load the client-local physics world for `path`.
     pub fn load(path: &Path) -> Result<Self, String> {
+        Self::load_with(path, |_| {})
+    }
+
+    /// Apply the same class defaults as the authoritative simulation.
+    pub fn load_with(
+        path: &Path,
+        configure: impl FnOnce(&mut [gold_bsp_common::EntityKv]),
+    ) -> Result<Self, String> {
         Ok(Self {
-            level: Level::load(path, None)?,
+            level: Level::load_with(path, None, configure)?,
             applied: 0,
             acked: 0,
             buttons: 0,
@@ -473,6 +481,10 @@ impl Predictor {
         self.publish(ch);
     }
 
+    /// Borrow the replay world for client-side sight and movement probes.
+    pub fn level(&self) -> &Level {
+        &self.level
+    }
     /// Predicted feet.
     #[must_use]
     pub fn feet(&self) -> Vec3 {

@@ -68,20 +68,17 @@ pub fn map_brush_convexes(bsp_path: &Path) -> Result<Vec<BrushConvex>, String> {
 /// submodel (walls, shelves, doors). Brush entities carry identity transforms
 /// — their geometry is compiled in world coordinates — so each entity's
 /// `PhysCollider` takes the volumes of its own model. One file read.
-pub fn map_brush_convexes_by_model(
-    bsp_path: &Path,
-) -> Result<HashMap<u32, Vec<BrushConvex>>, String> {
-    let data = std::fs::read(bsp_path).map_err(|e| format!("{}: {e}", bsp_path.display()))?;
-    let lumps = bsp_header(&data)?;
+pub(crate) fn convexes_by_model(data: &[u8]) -> Result<HashMap<u32, Vec<BrushConvex>>, String> {
+    let lumps = bsp_header(data)?;
     let mut models = vec![0];
-    models.extend(solid_brush_models(&data, &lumps)?);
+    models.extend(solid_brush_models(data, &lumps)?);
     log::info!(
         "[gold-bsp] map collision: worldspawn + {} solid brush submodels",
         models.len() - 1
     );
     let mut by_model = HashMap::with_capacity(models.len());
     for index in models {
-        match brush_convexes(&data, &lumps, index) {
+        match brush_convexes(data, &lumps, index) {
             Ok(volumes) => {
                 by_model.insert(index, volumes);
             }
@@ -159,7 +156,7 @@ fn brush_convexes(
         format!("model {model_index} convexes")
     };
     // Per-model walk detail is debug; INFO carries only the map total
-    // (`map_brush_convexes_by_model`).
+    // (`convexes_by_model`).
     log::debug!(
         "[gold-bsp] {label}: hull 0 root {root}: {} volumes, max_depth={max_depth}, bailed={bailed}",
         volumes.len()
@@ -169,38 +166,51 @@ fn brush_convexes(
         return Ok(Vec::new());
     }
 
-    let mut shapes = Vec::new();
-    let mut boxes = 0usize;
-    let mut hulls = 0usize;
-    let mut clamped = 0usize;
-    let mut skipped = 0usize;
-    for planes in &volumes {
-        let shape_planes = prepare_volume_planes(planes, bounds);
-        if shape_planes.len() > planes.len() {
-            clamped += 1;
-        }
-        match volume_to_convex(&shape_planes) {
-            Some(convex) => {
-                if matches!(convex, BrushConvex::AxisBox { .. }) {
-                    boxes += 1;
-                } else {
-                    hulls += 1;
-                }
-                shapes.push(convex);
-            }
-            None => skipped += 1,
-        }
+    // Each leaf is independent. Both listen-server worlds can be cooking at
+    // once, so leave cores for the other world, rendering and asset decode.
+    let workers = if volumes.len() < 512 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, |n| (n.get() / 3).clamp(1, 6))
+            .min(volumes.len().div_ceil(256))
+    };
+    let cook = |batch: &[Vec<HalfSpace>]| {
+        let mut shapes = Vec::with_capacity(batch.len());
+        shapes.extend(
+            batch
+                .iter()
+                .filter_map(|planes| volume_to_convex(bounded_vertices(planes, bounds))),
+        );
+        shapes
+    };
+    if workers == 1 {
+        return Ok(cook(&volumes));
     }
-    log::debug!(
-        "[gold-bsp] {label}: {} volumes -> {} shapes ({} boxes, {} hulls, {} clamped, {} skipped)",
-        volumes.len(),
-        shapes.len(),
-        boxes,
-        hulls,
-        clamped,
-        skipped
-    );
-    Ok(shapes)
+    // Concatenate in DFS order, not completion order: part indices are stable.
+    std::thread::scope(|scope| {
+        let mut batches = volumes.chunks(volumes.len().div_ceil(workers));
+        let first = batches.next().unwrap();
+        let jobs: Vec<_> = batches
+            .map(|batch| {
+                let job = std::thread::Builder::new()
+                    .name("bsp-leaves".into())
+                    .spawn_scoped(scope, move || cook(batch));
+                (batch, job)
+            })
+            .collect();
+        let mut shapes = Vec::with_capacity(volumes.len());
+        shapes.extend(cook(first));
+        for (batch, job) in jobs {
+            shapes.extend(match job {
+                Ok(handle) => handle
+                    .join()
+                    .map_err(|_| "BSP leaf worker panicked".to_owned())?,
+                Err(_) => cook(batch),
+            });
+        }
+        Ok(shapes)
+    })
 }
 
 /// DFS over the render tree collecting every solid leaf's path half-spaces.
@@ -294,15 +304,14 @@ fn half_spaces(normal: [f32; 3], dist: f32) -> (HalfSpace, HalfSpace) {
 /// Closed convex polyhedron vs half-space wedge open toward void (map edge
 /// brushes): probe far along each axis from the cell's center — a bounded
 /// cell must escape every probe.
-fn is_volume_bounded(planes: &[HalfSpace]) -> bool {
-    let verts = volume_vertices(planes);
+fn is_volume_bounded(planes: &[HalfSpace], verts: &[[f32; 3]]) -> bool {
     if verts.len() < 4 {
         return false;
     }
     if !verts.iter().all(|v| v.iter().all(|c| c.is_finite())) {
         return false;
     }
-    let (vmin, vmax) = aabb(&verts);
+    let (vmin, vmax) = aabb(verts);
     let center = mul3(add3(vmin, vmax), [0.5; 3]);
     let extent = (vmax[0] - vmin[0])
         .max(vmax[1] - vmin[1])
@@ -323,32 +332,22 @@ fn is_volume_bounded(planes: &[HalfSpace]) -> bool {
 
 /// Open leaf hulls (map edges) have no closing planes — clip them to the
 /// padded world AABB. Also clamps degenerate cells (no finite vertices).
-fn needs_world_clamp(planes: &[HalfSpace], bounds: ([f32; 3], [f32; 3])) -> bool {
-    if !is_volume_bounded(planes) {
-        return true;
-    }
+fn bounded_vertices(planes: &[HalfSpace], bounds: ([f32; 3], [f32; 3])) -> Vec<[f32; 3]> {
+    // Triple-plane intersections dominate hull extraction. Reuse the same
+    // vertices for the probes, size test and output unless we actually clip.
     let verts = volume_vertices(planes);
-    let (vmin, vmax) = aabb(&verts);
-    let (bmin, bmax) = bounds;
-    let world_size = sub3(bmax, bmin);
-    let vol_size = sub3(vmax, vmin);
-    vol_size[0] > world_size[0] * 1.25
-        || vol_size[1] > world_size[1] * 1.25
-        || vol_size[2] > world_size[2] * 1.25
-}
-
-fn prepare_volume_planes(planes: &[HalfSpace], bounds: ([f32; 3], [f32; 3])) -> Vec<HalfSpace> {
-    if needs_world_clamp(planes, bounds) {
-        clamp_volume_planes(planes, bounds)
-    } else {
-        planes.to_vec()
+    if is_volume_bounded(planes, &verts) {
+        let (vmin, vmax) = aabb(&verts);
+        let world_size = sub3(bounds.1, bounds.0);
+        let vol_size = sub3(vmax, vmin);
+        if !(0..3).any(|i| vol_size[i] > world_size[i] * 1.25) {
+            return verts;
+        }
     }
-}
-
-fn clamp_volume_planes(planes: &[HalfSpace], bounds: ([f32; 3], [f32; 3])) -> Vec<HalfSpace> {
-    let mut clipped = planes.to_vec();
+    let mut clipped = Vec::with_capacity(planes.len() + 6);
+    clipped.extend_from_slice(planes);
     clipped.extend_from_slice(&bounds_half_spaces(bounds));
-    clipped
+    volume_vertices(&clipped)
 }
 
 fn bounds_half_spaces(bounds: ([f32; 3], [f32; 3])) -> [HalfSpace; 6] {
@@ -386,8 +385,7 @@ fn is_solid_contents(contents: i32) -> bool {
     contents == CONTENTS_SOLID
 }
 
-fn volume_to_convex(planes: &[HalfSpace]) -> Option<BrushConvex> {
-    let verts = volume_vertices(planes);
+fn volume_to_convex(verts: Vec<[f32; 3]>) -> Option<BrushConvex> {
     if verts.len() < 4 {
         return None;
     }
@@ -571,7 +569,8 @@ mod tests {
             plane(0.5_f32.sqrt(), 0.5_f32.sqrt(), 0.0, 100.0), // redundant, box is inside
             plane(-0.5_f32.sqrt(), -0.5_f32.sqrt(), 0.0, 100.0),
         ];
-        let Some(BrushConvex::AxisBox { mins, maxs }) = volume_to_convex(&planes) else {
+        let Some(BrushConvex::AxisBox { mins, maxs }) = volume_to_convex(volume_vertices(&planes))
+        else {
             panic!("expected a cuboid");
         };
         assert_eq!(mins, [0.0, 8.0, 1.0]);
@@ -590,7 +589,7 @@ mod tests {
             plane(s, 0.0, s, 10.0), // real diagonal face, not redundant
         ];
         assert!(matches!(
-            volume_to_convex(&planes),
+            volume_to_convex(volume_vertices(&planes)),
             Some(BrushConvex::Hull { .. })
         ));
     }
@@ -628,8 +627,7 @@ mod tests {
         let planes = vec![plane(1.0, 0.0, 0.0, 0.0)];
         assert!(volume_vertices(&planes).is_empty());
         let bounds = ([-64.0, -64.0, -64.0], [128.0, 128.0, 128.0]);
-        let clipped = prepare_volume_planes(&planes, bounds);
-        let verts = volume_vertices(&clipped);
+        let verts = bounded_vertices(&planes, bounds);
         assert!(verts.len() >= 4);
         let (mins, maxs) = aabb(&verts);
         assert!(mins[0] >= bounds.0[0] - INSIDE_EPS);
@@ -646,11 +644,12 @@ mod tests {
             plane(0.0, 0.0, 1.0, 0.0),
             plane(0.0, 0.0, -1.0, 16.0),
         ];
-        assert!(!is_volume_bounded(&planes));
+        assert!(!is_volume_bounded(&planes, &volume_vertices(&planes)));
         let bounds = ([-419.0, -448.0, -64.0], [80.0, 692.0, 64.0]);
-        let clipped = prepare_volume_planes(&planes, bounds);
-        assert!(is_volume_bounded(&clipped));
-        let verts = volume_vertices(&clipped);
+        let verts = bounded_vertices(&planes, bounds);
+        let mut clipped = planes;
+        clipped.extend_from_slice(&bounds_half_spaces(bounds));
+        assert!(is_volume_bounded(&clipped, &verts));
         assert!(verts.len() >= 4);
         let (mins, maxs) = aabb(&verts);
         assert!(maxs[0] <= bounds.1[0] + INSIDE_EPS);

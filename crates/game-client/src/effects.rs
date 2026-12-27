@@ -46,8 +46,12 @@
 //! contacts come from the server when available, otherwise from the
 //! static world hull, which also anchors random arc strikes. `renderfx`
 //! pulse/strobe/flicker curves are close approximations. Oriented
-//! (`angles`) sprites always billboard. Non-sprite `model` values (`.mdl`,
-//! `.bsp`) are skipped, not rendered as models.
+//! (`angles`) sprites always billboard. External studio models
+//! (`models/**.mdl`) on `env_glow` / `env_sprite` / `cycler_sprite` /
+//! `func_illusionary` render through the shared skinned pipeline
+//! (`StudioModel` + `StudioAnim` on a client entity; body, skin, sequence,
+//! angles and scale honored, per-entity rendermode blending is not). Brush
+//! (`*N`) and bare-name models stay unrendered.
 //!
 //! Beyond the pure visuals: `cycler_sprite` materializes as a looping
 //! `env_sprite`, `env_blood` / `env_bubbles` / `env_funnel` run as
@@ -64,7 +68,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use deerpunk_engine_sdk::engine::components::{
-    EntityName, Mesh3D, TransformComponent, WorldTransformComponent, ENTITY_NAME_MAX,
+    AnimationPlayer, EntityName, Mesh3D, MultiMesh3D, TransformComponent, WorldTransformComponent,
+    ENTITY_NAME_MAX,
 };
 use deerpunk_engine_sdk::engine::material::{DrawMaterial, MaterialHandle};
 use deerpunk_engine_sdk::engine::resource::mesh::Mesh;
@@ -73,6 +78,7 @@ use deerpunk_engine_sdk::{Component, ComponentId, EngineApi, EntityId};
 use glam::{Quat, Vec3};
 use gold_bsp_common::{components::BspModel, parse_vec3_str, EntityKv, PlayerHulls};
 use gold_game::temp::{BloodColor, BEAM_LIFETIME};
+use gold_mdl_common::components::{StudioAnim, StudioModel};
 use gold_spr_common::spr::{parse_spr_frame, read_spr_metadata, spr_frame_geometry, SprGeometry};
 
 /// URI scheme prefix for textures this module materializes in place.
@@ -127,6 +133,11 @@ const BUBBLE_MAX_FREQUENCY: f32 = 10.0;
 /// one smoke sprite per emit period.
 const FUNNEL_DURATION: f32 = 6.0;
 const FUNNEL_EMIT_PERIOD: f32 = 0.08;
+
+/// Upper clamp on the studio `framerate` clock multiplier; the reference
+/// treats the key as a sprite fps, the skinned path only ever needs sane
+/// multipliers of the authored sequence fps.
+const MAX_STUDIO_FRAMERATE: f32 = 64.0;
 
 /// `renderfx` values this module bends alpha for (GoldSrc engine ids).
 const RFX_SLOW_PULSE: u32 = 1;
@@ -558,6 +569,55 @@ impl SpriteFx {
     }
 }
 
+// ── Studio instances ───────────────────────────────────────────
+
+/// True when the entity's `model` key names an external studio model the
+/// shared pipeline can load (`models/**.mdl`); `*N` brush models, `.spr`
+/// quads and bare names are not.
+fn model_is_studio(kv: &EntityKv) -> bool {
+    kv.get("model").is_some_and(|m| {
+        let m = m.as_str();
+        m.starts_with("models/") && m.ends_with(".mdl")
+    })
+}
+
+/// GoldSrc `angles` ("pitch yaw roll", degrees; the `angle` key is the
+/// yaw-only shorthand) → engine rotation for a studio entity. The reference
+/// renderer composes `Rz(yaw)·Ry(pitch)·Rx(roll)` and skinned studio
+/// geometry displays its authored axes (no bake in this pipeline), so the
+/// engine quaternion is the same composition — the same convention the
+/// replicated-prop spawners already use.
+fn gold_angles_rotation(kv: &EntityKv) -> Quat {
+    let (pitch, yaw, roll) =
+        match parse_vec3_str(kv.get("angles").map(String::as_str).unwrap_or("")) {
+            Some([pitch, yaw, roll]) => (pitch, yaw, roll),
+            None => (0.0, kv_f32(kv, "angle", 0.0), 0.0),
+        };
+    Quat::from_rotation_z(yaw.to_radians())
+        * Quat::from_rotation_y(pitch.to_radians())
+        * Quat::from_rotation_x(roll.to_radians())
+}
+
+/// One live external studio-model visual (`env_glow` / `env_sprite` /
+/// `cycler_sprite` / `func_illusionary` with a `models/**.mdl` model). The
+/// mesh/animation upload itself rides the shared studio pipeline — this
+/// module only spawns the entity ([`Effects::make_model`]) and drives its
+/// visibility and clock afterwards.
+struct StudioFx {
+    entity: EntityId,
+    target: Option<Box<str>>,
+    /// `env_glow` never responds to Use in the reference engine (its
+    /// targetname is killtarget only); the other classes toggle.
+    toggleable: bool,
+    visible: bool,
+    /// GoldSrc `framerate` → `AnimationPlayer::speed` (1.0 = authored fps,
+    /// 0 = frozen pose).
+    speed: f32,
+    /// Visibility/speed not yet applied: the `MultiMesh3D` appears when
+    /// `Models::sync` uploads the model.
+    pending: bool,
+}
+
 // ── Beam instances ─────────────────────────────────────────────
 
 /// Beam endpoint: a fixed world point or a targetname resolved per tick.
@@ -971,6 +1031,7 @@ pub struct Effects {
     sprite_materials: HashMap<SpriteMatKey, MaterialHandle>,
     beam_materials: HashMap<BeamMatKey, MaterialHandle>,
     sprites: Vec<SpriteFx>,
+    studios: Vec<StudioFx>,
     beams: Vec<BeamFx>,
     transient: Vec<Transient>,
     /// Refreshed RPG laser dot (`TempEntity::Dot`).
@@ -1022,6 +1083,7 @@ impl Effects {
             sprite_materials: HashMap::new(),
             beam_materials: HashMap::new(),
             sprites: Vec::new(),
+            studios: Vec::new(),
             beams: Vec::new(),
             transient: Vec::new(),
             dot: None,
@@ -1065,8 +1127,17 @@ impl Effects {
             let class = kv.get("classname").map(String::as_str).unwrap_or("");
             match class {
                 "env_sprite" | "env_glow" | "cycler_sprite" => {
-                    if let Some(sprite) = fx.make_sprite(api, kv) {
+                    if model_is_studio(kv) {
+                        if let Some(studio) = fx.make_model(api, kv) {
+                            fx.studios.push(studio);
+                        }
+                    } else if let Some(sprite) = fx.make_sprite(api, kv) {
                         fx.sprites.push(sprite);
+                    }
+                }
+                "func_illusionary" => {
+                    if let Some(studio) = fx.make_model(api, kv) {
+                        fx.studios.push(studio);
                     }
                 }
                 "env_beam" | "env_laser" => fx.spawn_beam(api, index, kv, None),
@@ -1088,8 +1159,10 @@ impl Effects {
             }
         }
         log::info!(
-            "[gold-fx] loaded {} sprite(s), {} beam(s), {} emitter(s) from {}",
+            "[gold-fx] loaded {} sprite(s), {} studio model(s), {} beam(s), \
+             {} emitter(s) from {}",
             fx.sprites.len(),
+            fx.studios.len(),
             fx.beams.len(),
             fx.emitters.len(),
             root.display()
@@ -1100,6 +1173,13 @@ impl Effects {
     /// A killtarget removes the effect permanently, including future strikes.
     pub fn kill(&mut self, api: &EngineApi, target: &str) {
         self.sprites.retain(|s| {
+            if s.target.as_deref() != Some(target) {
+                return true;
+            }
+            api.client_world.destroy(s.entity);
+            false
+        });
+        self.studios.retain(|s| {
             if s.target.as_deref() != Some(target) {
                 return true;
             }
@@ -1189,6 +1269,16 @@ impl Effects {
         }
         self.sprites = sprites;
 
+        let mut studios = std::mem::take(&mut self.studios);
+        for s in &mut studios {
+            if !s.toggleable || s.target.as_deref() != Some(target) {
+                continue;
+            }
+            s.visible = !s.visible;
+            s.pending = true;
+        }
+        self.studios = studios;
+
         let mut beams = std::mem::take(&mut self.beams);
         for b in &mut beams {
             if b.target.as_deref() != Some(target) {
@@ -1233,6 +1323,36 @@ impl Effects {
         }
         self.sprites = sprites;
 
+        // Studio fx: the model uploads through the shared pipeline
+        // (`Models::sync` picks up the `StudioModel` component). Once its
+        // `MultiMesh3D` exists, apply the pending visibility and the
+        // `framerate` clock; afterwards only existence is watched.
+        let mut studios = std::mem::take(&mut self.studios);
+        studios.retain_mut(|s| {
+            let w = &api.client_world;
+            if !w.is_alive(s.entity) {
+                return false;
+            }
+            if !s.pending {
+                return true;
+            }
+            let mm_id = MultiMesh3D::index();
+            if let Some(mut mm) = w.get::<MultiMesh3D>(s.entity, mm_id) {
+                mm.layer_mask = u32::from(s.visible);
+                w.set(s.entity, mm_id, mm);
+                if s.speed != 1.0 {
+                    let ap_id = AnimationPlayer::index();
+                    if let Some(mut player) = w.get::<AnimationPlayer>(s.entity, ap_id) {
+                        player.speed = s.speed;
+                        w.set(s.entity, ap_id, player);
+                    }
+                }
+                s.pending = false;
+            }
+            true
+        });
+        self.studios = studios;
+
         let mut beams = std::mem::take(&mut self.beams);
         for b in &mut beams {
             if b.expires.is_some_and(|until| until <= self.time) {
@@ -1266,6 +1386,7 @@ impl Effects {
             api.mesh.unpin(b.mesh);
         }
         self.sprites.clear();
+        self.studios.clear();
         self.materialized.clear();
         self.live_names.clear();
     }
@@ -1352,9 +1473,13 @@ impl Effects {
         let framerate = kv_f32(kv, "framerate", 10.0);
         let play_once = spawnflags & SF_SPRITE_PLAY_ONCE != 0;
         // Unnamed sprites are always on; named ones need Start On (or a
-        // play-once run, which starts on its own).
-        let visible =
-            target_name(kv).is_none() || spawnflags & SF_SPRITE_START_ON != 0 || play_once;
+        // play-once run, which starts on its own). env_glow ignores Use in
+        // the reference engine — its targetname is killtarget only — so it
+        // renders from spawn regardless of both.
+        let visible = glow_class
+            || target_name(kv).is_none()
+            || spawnflags & SF_SPRITE_START_ON != 0
+            || play_once;
         // Additive blending: glow/additive render modes, or an additive .spr
         // format (the formats are interchangeable in the reference engine).
         let additive = glow || rendermode == 5 || info.additive;
@@ -1402,6 +1527,70 @@ impl Effects {
                 xorshift01(&mut seed)
             },
             bucket: u8::MAX,
+        })
+    }
+
+    /// One external studio model (`models/**.mdl`) on `env_glow` /
+    /// `env_sprite` / `cycler_sprite` / `func_illusionary`: spawn a client
+    /// entity carrying `StudioModel` + `StudioAnim` + transform. The shared
+    /// pipeline uploads it (body/skin mask row, kv sequence 1:1 clip, model
+    /// cached per path across all entities); visibility and the `framerate`
+    /// clock are applied by [`Effects::tick`] once the upload lands.
+    /// Returns `None` for brush (`*N`) or missing models — the reference
+    /// server never spawns those as studio visuals.
+    fn make_model(&mut self, api: &EngineApi, kv: &EntityKv) -> Option<StudioFx> {
+        let class = kv.get("classname").map(String::as_str).unwrap_or("");
+        let model = kv.get("model").map(String::as_str).unwrap_or("");
+        if !model_is_studio(kv) {
+            log::debug!("[gold-fx] {class} with non-studio model '{model}' skipped");
+            return None;
+        }
+        let entity = api.client_world.spawn();
+        api.client_world.set(
+            entity,
+            <TransformComponent as Component>::index(),
+            TransformComponent {
+                position: kv_origin(kv),
+                rotation: gold_angles_rotation(kv),
+                scale: Vec3::splat(kv_f32(kv, "scale", 1.0).max(0.001)),
+            },
+        );
+        let mut studio = StudioModel::from_name(model);
+        studio.body = kv_u32(kv, "body", 0);
+        studio.skin = kv_u32(kv, "skin", 0);
+        api.client_world.set(entity, StudioModel::index(), studio);
+        api.client_world.set(
+            entity,
+            StudioAnim::index(),
+            StudioAnim {
+                // The kv sequence IS the pose: several of these models keep
+                // their rest pose far from the play area in sequence 0.
+                // Absent key → sequence 0.
+                sequence: kv_u32(kv, "sequence", 0),
+                gait_sequence: 0,
+            },
+        );
+        // env_glow renders unconditionally (its targetname is killtarget
+        // only); env_sprite honours Start On; named func_illusionary and
+        // cycler_sprite are Use toggles.
+        let glow = class == "env_glow";
+        let spawnflags = kv_u32(kv, "spawnflags", 0);
+        let visible = glow
+            || target_name(kv).is_none()
+            || spawnflags & SF_SPRITE_START_ON != 0
+            || spawnflags & SF_SPRITE_PLAY_ONCE != 0;
+        let framerate = kv_f32(kv, "framerate", 1.0);
+        Some(StudioFx {
+            entity,
+            target: target_name(kv),
+            toggleable: !glow,
+            visible,
+            speed: if framerate.is_finite() {
+                framerate.clamp(0.0, MAX_STUDIO_FRAMERATE)
+            } else {
+                1.0
+            },
+            pending: true,
         })
     }
 
@@ -2092,6 +2281,45 @@ fn once_duration(framerate: f32, frames: u32) -> f32 {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn studio_model_filter_matches_pipeline_resolver() {
+        let kv = |pairs: &[(&str, &str)]| -> EntityKv {
+            pairs
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        };
+        // ride::model_path (the pipeline resolver) accepts models/**.mdl only.
+        assert!(model_is_studio(&kv(&[("model", "models/mossfall/mf_stones.mdl")])));
+        assert!(!model_is_studio(&kv(&[("model", "sprites/glow01.spr")])));
+        assert!(!model_is_studio(&kv(&[("model", "*55")])));
+        assert!(!model_is_studio(&kv(&[("model", "mossfall/mf_stones.mdl")])));
+        assert!(!model_is_studio(&kv(&[])));
+    }
+
+    #[test]
+    fn gold_angles_rotation_matches_reference_composition() {
+        let kv = |angles: &str| -> EntityKv {
+            [("angles".to_owned(), angles.to_owned())].into_iter().collect()
+        };
+        let with_angle = |angle: f32| -> EntityKv {
+            [("angle".to_owned(), angle.to_string())].into_iter().collect()
+        };
+        // Skinned studio geometry faces +X at identity: GoldSrc yaw 0 → +X.
+        let fwd = |angles: &str| gold_angles_rotation(&kv(angles)) * Vec3::X;
+        assert!((fwd("0 0 0") - Vec3::X).length() < 1e-4);
+        assert!((fwd("0 90 0") - Vec3::Y).length() < 1e-4);
+        // Positive pitch tips the forward axis down (−Z) in GoldSrc.
+        assert!((fwd("90 0 0") - Vec3::NEG_Z).length() < 1e-4);
+        // Yaw + yaw-shorthand `angle` agree.
+        assert!(
+            (gold_angles_rotation(&kv("0 30 0")) * Vec3::X
+                - gold_angles_rotation(&with_angle(30.0)) * Vec3::X)
+                .length()
+                < 1e-4
+        );
+    }
 
     #[test]
     fn sprite_names_normalize_and_reject_traversal() {

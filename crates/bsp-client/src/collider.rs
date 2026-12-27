@@ -3,7 +3,6 @@
 //! A visible BSP model alone does not imply a solid body.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use deerpunk_engine_sdk::client_world::ClientWorldApi;
 use deerpunk_engine_sdk::engine::components::TransformComponent;
@@ -16,7 +15,7 @@ use deerpunk_engine_sdk::physics::ColliderPart;
 use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
 use glam::Vec3;
 use gold_bsp_common::components::BspModel;
-use gold_bsp_common::{generate_shapes, map_brush_convexes_by_model, BrushBody};
+use gold_bsp_common::{generate_shapes_from_resource, BrushBody, BspResource};
 
 /// One BSP model's registered shape handles + parts descriptors, shared by
 /// every static entity of that model (worldspawn = key `0`); built once per
@@ -32,6 +31,7 @@ struct ModelShapes {
 /// ([`release_map_colliders`]).
 #[derive(Default)]
 pub struct MapColliderState {
+    pending: Option<Result<HashMap<u32, Vec<gold_bsp_common::BrushConvex>>, String>>,
     /// Parsed once per map; `None` until the first ensure / after a release.
     models: Option<HashMap<u32, ModelShapes>>,
     /// Worldspawn (model 0) collider: entity + its parts handle.
@@ -44,6 +44,13 @@ pub struct MapColliderState {
 }
 
 impl MapColliderState {
+    /// Transfer decoded CPU geometry; shape handles are created only on the owner thread.
+    pub fn stage(
+        &mut self,
+        geometry: Result<HashMap<u32, Vec<gold_bsp_common::BrushConvex>>, String>,
+    ) {
+        self.pending = Some(geometry);
+    }
     /// The one-attempt map-collider parse is spent (built or failed) — the
     /// loading screen's COLLIDER phase is over either way.
     pub fn tried(&self) -> bool {
@@ -124,7 +131,7 @@ pub fn ensure_map_colliders<M: Component + Copy>(
     api: &EngineApi,
     state: &mut MapColliderState,
     worldspawn_entity: Option<EntityId>,
-    bsp_path: &Path,
+    bsp: &BspResource,
     brush_category: impl Fn(M) -> u32,
 ) {
     if state.models.is_none() {
@@ -133,12 +140,13 @@ pub fn ensure_map_colliders<M: Component + Copy>(
         }
         // One attempt per map: a failure must not retry the parse every frame.
         state.tried = true;
-        let by_model = match map_brush_convexes_by_model(bsp_path) {
+        let start = std::time::Instant::now();
+        let by_model = match state.pending.take().unwrap_or_else(|| bsp.convexes()) {
             Ok(by_model) => by_model,
             Err(e) => {
                 log::error!(
                     "[gold-bsp] map convexes failed ({}): {e}",
-                    bsp_path.display()
+                    bsp.path().display()
                 );
                 return;
             }
@@ -148,7 +156,7 @@ pub fn ensure_map_colliders<M: Component + Copy>(
         let degenerate = by_model.values().all(|volumes| volumes.is_empty());
         let mut models = HashMap::with_capacity(by_model.len());
         if degenerate {
-            match generate_shapes(api, &[], bsp_path) {
+            match generate_shapes_from_resource(api, &[], bsp) {
                 Some(shapes) => {
                     models.insert(
                         0,
@@ -165,7 +173,7 @@ pub fn ensure_map_colliders<M: Component + Copy>(
                 if volumes.is_empty() {
                     continue;
                 }
-                match generate_shapes(api, &volumes, bsp_path) {
+                match generate_shapes_from_resource(api, &volumes, bsp) {
                     Some(shapes) => {
                         models.insert(
                             index,
@@ -186,6 +194,11 @@ pub fn ensure_map_colliders<M: Component + Copy>(
                 }
             }
         }
+        log::info!(
+            "[map-load] client shapes_ms={:.2} models={}",
+            start.elapsed().as_secs_f64() * 1000.0,
+            models.len()
+        );
         state.models = Some(models);
     }
 
@@ -193,6 +206,7 @@ pub fn ensure_map_colliders<M: Component + Copy>(
     if state.worldspawn.is_none() {
         if let Some(entity) = worldspawn_entity {
             if let Some(model) = state.models.as_ref().and_then(|m| m.get(&0)) {
+                let start = std::time::Instant::now();
                 if let Some(parts) = attach_brush_collider(
                     api,
                     &api.client_world,
@@ -204,6 +218,10 @@ pub fn ensure_map_colliders<M: Component + Copy>(
                     log::info!(
                         "[gold-bsp] map collider: {} parts (worldspawn {entity:#x})",
                         model.parts.len()
+                    );
+                    log::info!(
+                        "[map-load] client world_attach_ms={:.2}",
+                        start.elapsed().as_secs_f64() * 1000.0
                     );
                     state.worldspawn = Some((entity, parts));
                 }
@@ -292,5 +310,6 @@ pub fn release_map_colliders(api: &EngineApi, state: &mut MapColliderState) {
             }
         }
     }
+    state.pending = None;
     state.tried = false;
 }

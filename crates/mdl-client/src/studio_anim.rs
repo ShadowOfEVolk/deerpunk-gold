@@ -66,7 +66,9 @@ use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use gold_mdl_common::components::StudioAnim;
 use gold_mdl_common::weights::{self, Influence, STUDIO_HAS_BONEINFO, STUDIO_HAS_BONEWEIGHTS};
-use gold_mdl_common::{STUDIO_NF_ADDITIVE, STUDIO_NF_UV_COORDS};
+use gold_mdl_common::{
+    decode_tri_stream, submodel_table, MODEL_SIZE, STUDIO_NF_ADDITIVE, STUDIO_NF_UV_COORDS,
+};
 
 use crate::visual::StudioVisual;
 use crate::yaw::{LookJoint, TwistJoint, YawBones};
@@ -131,7 +133,6 @@ const STUDIO_ZR: u32 = 0x0020;
 const MOUTH_CONTROLLER_SLOT: i32 = 4;
 const TEXTURE_SIZE: usize = 80; // name[64] flags width height index
 const BODYPART_SIZE: usize = 76; // name[64] nummodels base modelindex
-const MODEL_SIZE: usize = 112; // name[64] type boundingradius nummesh …
 const MESH_SIZE: usize = 20; // numtris triindex skinref numnorms flags
 const SEQ_STRIDE_CLASSIC: usize = 112;
 const SEQ_STRIDE_PX: usize = 176; // pxstudiomdl: extended descriptor
@@ -469,12 +470,6 @@ impl<'a> Rd<'a> {
             self.span(off, 4, "float")?.try_into().unwrap(),
         ))
     }
-
-    fn u16(&self, off: usize) -> Result<u16, String> {
-        Ok(u16::from_le_bytes(
-            self.span(off, 2, "short")?.try_into().unwrap(),
-        ))
-    }
 }
 
 /// Reads the .mdl sections the skinned renderer needs: bones (rest +
@@ -769,13 +764,11 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
         if group_base == 0 {
             return Err(rd.err(format!("bodypart {i} has base 0")));
         }
-        let model_span = rd.span(
-            model_index as usize,
-            nummodels.max(0) as usize * MODEL_SIZE,
-            &format!("bodypart {i} submodel array"),
-        )?;
-        let mut models = Vec::with_capacity(nummodels.max(0) as usize);
-        for m in 0..nummodels.max(0) as usize {
+        let model_span = submodel_table(bytes, model_index, nummodels)
+            .ok_or_else(|| rd.err(format!("bodypart {i} ({name}) invalid submodel array")))?;
+        let nummodels = model_span.len() / MODEL_SIZE;
+        let mut models = Vec::with_capacity(nummodels);
+        for m in 0..nummodels {
             let mbase = m * MODEL_SIZE;
             let nummesh =
                 i32::from_le_bytes(model_span[mbase + 72..mbase + 76].try_into().unwrap());
@@ -925,14 +918,15 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
                     .tex_flags
                     .get(ti)
                     .is_some_and(|f| f & STUDIO_NF_UV_COORDS != 0);
-                let (corners, tris) =
-                    decode_tri_stream(&rd, triindex as usize, numverts, numnorms, half_uv)?;
-                if tris.len() != numtris as usize {
-                    return Err(rd.err(format!(
-                        "bodypart {i} submodel {m} mesh {k}: stream decodes to {} triangles, header says {numtris}",
-                        tris.len()
-                    )));
-                }
+                let (corners, tris) = decode_tri_stream(
+                    bytes,
+                    label,
+                    triindex as usize,
+                    numverts,
+                    numnorms,
+                    half_uv,
+                    numtris as usize,
+                )?;
                 meshes.push(RawMesh {
                     corners,
                     tris,
@@ -951,97 +945,12 @@ fn parse_mdl_anim(bytes: &[u8], label: &str) -> Result<MdlAnim, String> {
         mdl.bodyparts.push(Bodypart {
             name,
             base: group_base,
-            nummodels: nummodels.max(0) as u32,
+            nummodels: nummodels as u32,
             models,
         });
     }
 
     Ok(mdl)
-}
-
-/// LE IEEE binary16 → f32 (subnormals, signed zero, Inf, NaN included).
-fn half_to_float(h: u16) -> f32 {
-    let sign = ((h >> 15) as u32) << 31;
-    let exp = ((h >> 10) & 0x1f) as u32;
-    let frac = (h & 0x3ff) as u32;
-    let bits = match exp {
-        0 if frac == 0 => sign,                            // ±0
-        0 => sign | ((127 - 15 + 1) << 23) | (frac << 13), // subnormal → normal
-        31 => sign | (0xff << 23) | (frac << 13),          // Inf / NaN
-        e => sign | ((e + 127 - 15) << 23) | (frac << 13), // normal
-    };
-    f32::from_bits(bits)
-}
-
-/// Triangle command stream (1:1 with gold-mdl-common's `decode_tri_stream`):
-/// an i16 count (negative = fan, positive = strip, 0 = end), then `|count|`
-/// quads `(vertex, normal, s, t)`. Strip→list flips the vertex order every
-/// other triangle, fan — a fan; returns the corners and triangles (indices
-/// into corners, native CW winding of the file — the CW→CCW flip is done by
-/// the part builder).
-fn decode_tri_stream(
-    rd: &Rd,
-    start: usize,
-    num_verts: usize,
-    num_norms: usize,
-    half_uv: bool,
-) -> Result<(Vec<(u16, u16, f32, f32)>, Vec<[u16; 3]>), String> {
-    let mut corners: Vec<(u16, u16, f32, f32)> = Vec::new();
-    let mut tris: Vec<[u16; 3]> = Vec::new();
-    let mut pos = start;
-    loop {
-        let count = rd.u16(pos)? as i16;
-        pos += 2;
-        if count == 0 {
-            break;
-        }
-        let fan = count < 0;
-        let len = count.unsigned_abs() as usize;
-        let first = corners.len();
-        for _ in 0..len {
-            let quad: [u8; 8] = rd.span(pos, 8, "triangle command")?.try_into().unwrap();
-            pos += 8;
-            let vi = u16::from_le_bytes(quad[0..2].try_into().unwrap());
-            let ni = u16::from_le_bytes(quad[2..4].try_into().unwrap());
-            let (s, t) = if half_uv {
-                (
-                    half_to_float(u16::from_le_bytes(quad[4..6].try_into().unwrap())),
-                    half_to_float(u16::from_le_bytes(quad[6..8].try_into().unwrap())),
-                )
-            } else {
-                (
-                    f32::from(i16::from_le_bytes(quad[4..6].try_into().unwrap())),
-                    f32::from(i16::from_le_bytes(quad[6..8].try_into().unwrap())),
-                )
-            };
-            if vi as usize >= num_verts {
-                return Err(rd.err(format!(
-                    "triangle stream at {start}: vertex index {vi} >= {num_verts}"
-                )));
-            }
-            if ni as usize >= num_norms {
-                return Err(rd.err(format!(
-                    "triangle stream at {start}: normal index {ni} >= {num_norms}"
-                )));
-            }
-            corners.push((vi, ni, s, t));
-        }
-        let idx: Vec<usize> = (first..corners.len()).collect();
-        if fan {
-            for i in 1..idx.len().saturating_sub(1) {
-                tris.push([idx[0] as u16, idx[i] as u16, idx[i + 1] as u16]);
-            }
-        } else {
-            for (i, w) in idx.windows(3).enumerate() {
-                if i % 2 == 0 {
-                    tris.push([w[0] as u16, w[1] as u16, w[2] as u16]);
-                } else {
-                    tris.push([w[1] as u16, w[0] as u16, w[2] as u16]);
-                }
-            }
-        }
-    }
-    Ok((corners, tris))
 }
 
 // --- sequence frames → clips -----------------------------------------------
@@ -1090,13 +999,57 @@ fn sample_channel(
     Ok(Some(0.0)) // data ended before the frame — zero delta
 }
 
+// The authored mesh and rest transforms are identical for every sequence.
+fn sole_vertices(mdl: &MdlAnim) -> Vec<SoleVert> {
+    if !mdl.root_canon {
+        return Vec::new();
+    }
+    let mut rest_hl: Vec<Matrix3x4> = Vec::with_capacity(mdl.bones.len());
+    for bone in &mdl.bones {
+        let local = bone_local_matrix(&bone.value);
+        rest_hl.push(if bone.parent < 0 {
+            local
+        } else {
+            concat_transforms(&rest_hl[bone.parent as usize], &local)
+        });
+    }
+    // Every vertex in the space the clip pose acts on (AUTHORED model
+    // space, no canon/lift): rigid — the bone-local raw (rest-world
+    // inverse applied to the parsed vertex); weighted — the file vertex
+    // is already model space, the pose blends through the file
+    // poseToBone matrices (`SoleVert::Weighted`).
+    let mut raw: Vec<SoleVert> = Vec::new();
+    for bp in &mdl.bodyparts {
+        for model in &bp.models {
+            match &model.blend {
+                Some((vinfl, _)) => {
+                    for (v, inf) in model.verts.iter().zip(vinfl) {
+                        raw.push(SoleVert::Weighted(*v, inf.joints, inf.weights));
+                    }
+                }
+                None => {
+                    for (v, &bone) in model.verts.iter().zip(&model.vertinfo) {
+                        raw.push(SoleVert::Rigid(
+                            bone as usize,
+                            transform_point(&invert_rigid(&rest_hl[bone as usize]), *v),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    raw
+}
+
+type ClipKeys = (f32, u32, Vec<f32>);
+
 /// Clip keys (12 f32: track i32, time, t xyz, q xyzw, scale xyz) for one
 /// sequence: per-frame sampling of every channel of every bone, 1:1 with
 /// HLSDK `CalcBonePosition`/`CalcBoneQuaternion` at s = 0 (the engine
 /// interpolates between keys itself). Signed i16 values × bone.scale +
 /// bone.value. Looping sequences get an extra key at `t = duration` with the
 /// frame-0 pose — a smooth cycle wrap.
-fn build_clip_keys(mdl: &MdlAnim, data: &[u8], seq: usize) -> Option<(f32, u32, Vec<f32>)> {
+fn build_clip_keys(mdl: &MdlAnim, data: &[u8], seq: usize, raw: &[SoleVert]) -> Option<ClipKeys> {
     let seq = &mdl.sequences[seq];
     let fps = if seq.fps > 0.0 { seq.fps } else { return None };
     let numframes = seq.numframes;
@@ -1122,44 +1075,12 @@ fn build_clip_keys(mdl: &MdlAnim, data: &[u8], seq: usize) -> Option<(f32, u32, 
     let sole_lifts: Vec<f32> = if !mdl.root_canon {
         Vec::new()
     } else {
-        let mut rest_hl: Vec<Matrix3x4> = Vec::with_capacity(mdl.bones.len());
-        for bone in &mdl.bones {
-            let local = bone_local_matrix(&bone.value);
-            rest_hl.push(if bone.parent < 0 {
-                local
-            } else {
-                concat_transforms(&rest_hl[bone.parent as usize], &local)
-            });
-        }
-        // Every vertex in the space the clip pose acts on (AUTHORED model
-        // space, no canon/lift): rigid — the bone-local raw (rest-world
-        // inverse applied to the parsed vertex); weighted — the file vertex
-        // is already model space, the pose blends through the file
-        // poseToBone matrices (`SoleVert::Weighted`).
-        let mut raw: Vec<SoleVert> = Vec::new();
-        for bp in &mdl.bodyparts {
-            for model in &bp.models {
-                match &model.blend {
-                    Some((vinfl, _)) => {
-                        for (v, inf) in model.verts.iter().zip(vinfl) {
-                            raw.push(SoleVert::Weighted(*v, inf.joints, inf.weights));
-                        }
-                    }
-                    None => {
-                        for (v, &bone) in model.verts.iter().zip(&model.vertinfo) {
-                            raw.push(SoleVert::Rigid(
-                                bone as usize,
-                                transform_point(&invert_rigid(&rest_hl[bone as usize]), *v),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
         let n = if seq.looping { loop_frames } else { numframes } as usize;
         let mut sole: Vec<f32> = Vec::with_capacity(n);
+        let mut locals: Vec<Matrix3x4> = Vec::with_capacity(mdl.bones.len());
+        let (mut lowest, mut highest) = (f32::INFINITY, f32::NEG_INFINITY);
         for f in 0..n {
-            let mut locals: Vec<Matrix3x4> = Vec::with_capacity(mdl.bones.len());
+            locals.clear();
             for (i, bone) in mdl.bones.iter().enumerate() {
                 let local = bone_local_matrix(&sample_bone_value(data, seq, bone, i, f as u32));
                 locals.push(if bone.parent < 0 {
@@ -1185,15 +1106,18 @@ fn build_clip_keys(mdl: &MdlAnim, data: &[u8], seq: usize) -> Option<(f32, u32, 
                         .sum::<f32>(),
                 })
                 .fold(f32::INFINITY, f32::min);
-            sole.push(lo);
+            lowest = lowest.min(lo);
+            highest = highest.max(lo);
+            // The range only grows: no remaining frame can turn this jump
+            // back into a grounded clip.
+            if highest - lowest > SOLE_BAND {
+                sole.clear();
+                sole.resize(n, mdl.root_z_lift);
+                break;
+            }
+            sole.push(-lo);
         }
-        let hi = sole.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let lo = sole.iter().copied().fold(f32::INFINITY, f32::min);
-        if hi - lo <= SOLE_BAND {
-            sole.iter().map(|s| -s).collect()
-        } else {
-            vec![mdl.root_z_lift; n]
-        }
+        sole
     };
     let root_lift = |b: usize, f: u32| -> f32 {
         if b == 0 && !sole_lifts.is_empty() {
@@ -1281,6 +1205,50 @@ fn build_clip_keys(mdl: &MdlAnim, data: &[u8], seq: usize) -> Option<(f32, u32, 
     Some((duration, track_count, keys))
 }
 
+// Pipeline CPU sampling with owner-thread handle creation. Each lane retains
+// at most one queued result, and sequence order is independent of scheduling.
+fn prepare_clips(mdl: &MdlAnim, data: &[u8], mut install: impl FnMut(usize, Option<ClipKeys>)) {
+    let raw = sole_vertices(mdl);
+    let sample = |i| build_clip_keys(mdl, data, i, &raw);
+    let count = mdl.sequences.len();
+    let lanes = if mdl.root_canon && count >= 8 {
+        std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 6))
+    } else {
+        1
+    };
+    if lanes == 1 {
+        for i in 0..count {
+            install(i, sample(i));
+        }
+        return;
+    }
+    std::thread::scope(|scope| {
+        let receivers: Vec<_> = (0..lanes)
+            .map(|lane| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::Builder::new()
+                    .name("mdl-keys".into())
+                    .spawn_scoped(scope, move || {
+                        for i in (lane..count).step_by(lanes) {
+                            if tx.send(sample(i)).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .ok()
+                    .map(|_| rx)
+            })
+            .collect();
+        for i in 0..count {
+            let keys = match &receivers[i % lanes] {
+                Some(rx) => rx.recv().expect("MDL sampling worker stopped"),
+                None => sample(i),
+            };
+            install(i, keys);
+        }
+    });
+}
+
 // --- skinned visual of one model --------------------------------------------
 
 /// Resources of one model (path): skeleton, inverse-bind palette, clips
@@ -1329,6 +1297,9 @@ struct SkinnedVisual {
     base: StudioVisual,
     /// Resolved embedded texture per group (after skin-family remapping).
     group_textures: Vec<usize>,
+    /// Sparse decorations share the vertex buffer, not hundreds of hidden
+    /// scene rows per instance. The boxed tables live as long as the model.
+    compact: HashMap<(u32, u32), Box<[MeshGroup]>>,
 }
 
 impl SkinnedVisual {
@@ -1370,6 +1341,29 @@ impl SkinnedVisual {
         let mut value = self.base.multimesh_value(0, body, skin, fp_hide);
         if let Some(groups) = override_groups {
             value.groups = groups.as_ptr();
+        } else if value.group_count > 64 && !self.base.group_keys.iter().any(|key| key.3) {
+            // A first-person mirror needs both masks in the same index space.
+            // Leave those models (and dense selections) on the mask-only path.
+            let row = &self.base.masks[&(body, skin)];
+            let count: u32 = row.iter().map(|bits| bits.count_ones()).sum();
+            if (1..=64).contains(&count) {
+                let groups = self.compact.entry((body, skin)).or_insert_with(|| {
+                    let mut selected = Vec::with_capacity(count as usize);
+                    for (word, &bits) in row.iter().enumerate() {
+                        let mut bits = bits;
+                        while bits != 0 {
+                            let index = word * 64 + bits.trailing_zeros() as usize;
+                            selected.push(self.base.tables[0][index]);
+                            bits &= bits - 1;
+                        }
+                    }
+                    selected.into_boxed_slice()
+                });
+                value.groups = groups.as_ptr();
+                value.group_count = count;
+                value.mask = [u64::MAX >> (64 - count), 0, 0, 0];
+                value.mask_words = 1;
+            }
         }
         value
     }
@@ -1935,6 +1929,7 @@ pub fn ensure_entity(
                 model.visual = Some(SkinnedVisual {
                     base: StudioVisual::poisoned(),
                     group_textures: Vec::new(),
+                    compact: HashMap::new(),
                 });
                 return false;
             }
@@ -2068,14 +2063,16 @@ pub fn sync_sequences(
             );
         }
         let (idx, _clip, looping) = chosen;
-        entry.last_sequence = Some(sequence);
+        let switching = entry.last_sequence.replace(sequence).is_some();
         let loop_mode = if looping {
             AnimLoopMode::Loop as u8
         } else {
             AnimLoopMode::Once as u8
         };
         if let Some(mut player) = w.get::<AnimationPlayer>(e, anim_player_id) {
-            if player.clip != idx as u8 {
+            // A newly spawned model has no previous pose. Clip zero can
+            // intentionally park an entire decoration outside the map.
+            if switching && player.clip != idx as u8 {
                 // Short crossfade between sequences (idle↔walk, sit/stand):
                 // the engine brings the weight to 1 itself and clears the
                 // fields.
@@ -2570,12 +2567,15 @@ fn build_model(
     player_frame: bool,
     socket_joints: &[&str],
 ) -> Result<ModelAnim, String> {
+    let start = std::time::Instant::now();
     let bytes = gold_mdl_common::read_studio(path)?;
+    let read_ms = start.elapsed().as_secs_f64() * 1000.0;
     let label = std::path::Path::new(path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_owned());
     let mut mdl = parse_mdl_anim(&bytes, &label)?;
+    let parse_ms = start.elapsed().as_secs_f64() * 1000.0 - read_ms;
     let joints = mdl.bones.len();
 
     // --- player_frame: the legacy player-model frame -----------------------
@@ -2644,8 +2644,9 @@ fn build_model(
         .map(|name| Socket::new(&mdl.bones, name))
         .collect();
     let mut clips = Vec::with_capacity(mdl.sequences.len());
-    for (i, seq) in mdl.sequences.iter().enumerate() {
-        let built = build_clip_keys(&mdl, &bytes, i).and_then(|(duration, track_count, keys)| {
+    prepare_clips(&mdl, &bytes, |i, keys| {
+        let seq = &mdl.sequences[i];
+        let built = keys.and_then(|(duration, track_count, keys)| {
             let handle = api.anim.animation_build(duration, track_count, &keys);
             (handle != 0).then_some((handle, duration, keys))
         });
@@ -2668,7 +2669,11 @@ fn build_model(
                 clips.push((0, seq.looping));
             }
         }
-    }
+    });
+    log::info!(
+        "[map-load] mdl={path} read_ms={read_ms:.2} parse_ms={parse_ms:.2} skeleton_clips_ms={:.2}",
+        start.elapsed().as_secs_f64() * 1000.0 - read_ms - parse_ms
+    );
     Ok(ModelAnim {
         skeleton,
         bind,
@@ -2768,7 +2773,27 @@ fn build_model_visual(
         return Err("empty skin table".into());
     }
     // RGBA texture decode — the same gold_mdl_common path as the static path.
+    let start = std::time::Instant::now();
     let textures = gold_mdl_common::decode_textures(data, path)?;
+    let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mut upload = std::time::Duration::ZERO;
+    let mut materials = vec![None; textures.len()];
+    // A model pack can provide lighting for its own skinned surfaces.
+    // Keep material lookup local to game content, never traverse a BSP path.
+    let pack_shader = path
+        .strip_prefix("models/")
+        .and_then(|p| p.rsplit_once('/'))
+        .map(|(dir, _)| dir)
+        .filter(|dir| {
+            dir.split('/').all(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        })
+        .map(|dir| format!("shaders/models/{dir}/studio_skinned.wgsl"))
+        .filter(|p| std::path::Path::new(p).is_file())
+        .map(|p| format!("file://{p}"));
 
     // player_frame: the frame bake into the geometry ([-y, x, z]; the lift
     // lives in the clip root keys) — consistent with the rest/clip
@@ -2810,22 +2835,9 @@ fn build_model_visual(
                 continue;
             };
             for mesh in &sub.meshes {
-                // One part per mesh: the whole bodypart carries one FP flag.
-                let mut corners: Vec<usize> = Vec::new();
-                let mut tris: Vec<[u16; 3]> = Vec::new();
-                for tri in &mesh.tris {
-                    let mut local = [0u16; 3];
-                    for (k, &ci) in tri.iter().enumerate() {
-                        local[k] = match corners.iter().position(|&c| c == ci as usize) {
-                            Some(p) => p as u16,
-                            None => {
-                                corners.push(ci as usize);
-                                (corners.len() - 1) as u16
-                            }
-                        };
-                    }
-                    tris.push(local);
-                }
+                // The decoder's indices already refer to the corner stream.
+                // Connectors can leave a few unused corners, but remapping
+                // every index with a linear search costs quadratic load time.
                 {
                     let base_v = (vertex_bytes.len() / SKINNED_STRIDE) as u32;
                     let first_index = indices.len() as u32;
@@ -2839,8 +2851,7 @@ fn build_model_visual(
                         .unwrap_or(0) as usize;
                     let (tw, th) = mdl.tex_sizes.get(ti0).copied().unwrap_or((1, 1));
                     let (tw, th) = (tw.max(1) as f32, th.max(1) as f32);
-                    for &ci in &corners {
-                        let (vi, ni, s, t) = mesh.corners[ci];
+                    for &(vi, ni, s, t) in &mesh.corners {
                         let p = bake(sub.verts[vi as usize]);
                         let n = bake(sub.norms[ni as usize]);
                         // JOINTS_0/WEIGHTS_0: weighted submodels carry the
@@ -2876,7 +2887,7 @@ fn build_model_visual(
                             mmax[k] = mmax[k].max(p[k]);
                         }
                     }
-                    for tri in &tris {
+                    for tri in &mesh.tris {
                         // GoldSrc winding — CW-front; flip to CCW for the renderer.
                         indices.extend_from_slice(&[
                             base_v + tri[0] as u32,
@@ -2884,43 +2895,45 @@ fn build_model_visual(
                             base_v + tri[1] as u32,
                         ]);
                     }
-                    let index_count = (tris.len() * 3) as u32;
+                    let index_count = (mesh.tris.len() * 3) as u32;
                     for (family, row) in mdl.skins.iter().enumerate() {
                         let skinref = mesh.skinref.min(row.len().saturating_sub(1));
                         let tex_i = row[skinref] as usize;
-                        let tex_uri = format!("mdl://{path}#tex:{tex_i}");
                         let Some(tex) = textures.get(tex_i) else {
                             return Err(format!("part texture {tex_i} out of range"));
                         };
-                        if tex_uploaded.insert(tex_uri.clone()) {
-                            if let Err(e) = api
-                                .textures
-                                .update_texture_fmt(&tex_uri, tex.width, tex.height, &tex.rgba, 0)
-                            {
-                                tex_uploaded.remove(&tex_uri);
-                                return Err(format!("texture '{tex_uri}': {e}"));
-                            }
-                        }
-                        // STUDIO_NF_ADDITIVE: full additive part, no opacity prop
-                        // needed.
-                        let shader = if tex.flags & STUDIO_NF_ADDITIVE != 0 {
-                            SKINNED_SHADER_ADDITIVE
+                        let material = if let Some(handle) = materials[tex_i] {
+                            handle
                         } else {
-                            SKINNED_SHADER
+                            let uri = format!("mdl://{path}#tex:{tex_i}");
+                            if !tex_uploaded.contains(&uri) {
+                                let t = std::time::Instant::now();
+                                api.textures
+                                    .update_texture_fmt(&uri, tex.width, tex.height, &tex.rgba, 0)
+                                    .map_err(|e| format!("texture '{uri}': {e}"))?;
+                                upload += t.elapsed();
+                            }
+                            let shader = if tex.flags & STUDIO_NF_ADDITIVE != 0 {
+                                SKINNED_SHADER_ADDITIVE
+                            } else {
+                                pack_shader.as_deref().unwrap_or(SKINNED_SHADER)
+                            };
+                            let props =
+                                format!("[[\"_BaseMap\",\"{}\"]]", gold_common::json_escape(&uri));
+                            tex_uploaded.insert(uri);
+                            let mat = api.materials.create(shader, "", props.as_bytes());
+                            if mat == 0 {
+                                return Err(format!("material create failed for part {tex_i}"));
+                            }
+                            let handle = MaterialHandle(mat);
+                            materials[tex_i] = Some(handle);
+                            handle
                         };
-                        let props = format!(
-                            "[[\"_BaseMap\",\"{}\"]]",
-                            gold_common::json_escape(&tex_uri)
-                        );
-                        let mat = api.materials.create(shader, "", props.as_bytes());
-                        if mat == 0 {
-                            return Err(format!("material create failed for part {tex_i}"));
-                        }
                         groups.push(MeshGroup {
                             first_index,
                             index_count,
                             vertex_offset: 0,
-                            material: MaterialHandle(mat),
+                            material,
                             // Shared conservative model box: bodyparts deform
                             // with the pose, the per-part rest-AABB is not honest.
                             bounds_min: [0.0; 3], // filled in below
@@ -2968,6 +2981,7 @@ fn build_model_visual(
     if mesh == MeshHandle::INVALID {
         return Err("mesh upload failed".into());
     }
+    log::info!("[map-load] mdl={path} textures={} decode_ms={decode_ms:.2} upload_ms={:.2} visual_ms={:.2}",textures.len(),upload.as_secs_f64()*1000.0,start.elapsed().as_secs_f64()*1000.0);
     Ok(SkinnedVisual {
         base: StudioVisual {
             mesh,
@@ -2979,6 +2993,7 @@ fn build_model_visual(
             families: mdl.skins.len(),
         },
         group_textures,
+        compact: HashMap::new(),
     })
 }
 
@@ -3124,7 +3139,39 @@ mod tests {
                 families: 2,
             },
             group_textures: vec![7, 2, 2, 7, 7, 2],
+            compact: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn sparse_selections_keep_ranges_and_materials_across_mask_words() {
+        let mut visual = material_override_visual();
+        let base = &mut visual.base;
+        base.bodyparts = vec![(1, 150), (150, 1)];
+        base.families = 1;
+        base.group_keys = (0..150).map(|v| (0, v, 0, false)).collect();
+        base.group_keys.push((1, 0, 0, false));
+        let template = base.tables[0][0];
+        base.tables[0] = (0..151)
+            .map(|i| MeshGroup {
+                first_index: 3 * i,
+                material: MaterialHandle(i + 1),
+                ..template
+            })
+            .collect();
+        let first = visual.multimesh_value(129, 0, false, None);
+        for body in 0..150 {
+            let m = visual.multimesh_value(body, 0, false, None);
+            assert_eq!((m.group_count, m.mask_words, m.mask[0]), (2, 1, 3));
+            // SAFETY: both tables are owned by the live visual.
+            let selected = unsafe { m.copy_groups() };
+            assert_eq!(selected[0], visual.base.tables[0][body as usize]);
+            assert_eq!(selected[1], visual.base.tables[0][150]);
+        }
+        assert_eq!(
+            first.groups,
+            visual.multimesh_value(129, 0, false, None).groups
+        );
     }
 
     #[test]
@@ -3195,7 +3242,7 @@ mod tests {
             return;
         };
         let mdl = parse_mdl_anim(&bytes, "casing").unwrap();
-        let (duration, _, keys) = build_clip_keys(&mdl, &bytes, 0).unwrap();
+        let (duration, _, keys) = build_clip_keys(&mdl, &bytes, 0, &sole_vertices(&mdl)).unwrap();
         assert!(duration.is_finite() && duration > 0.);
         assert!(!keys.is_empty() && keys.iter().all(|v| v.is_finite()));
         let model =
@@ -3480,7 +3527,8 @@ mod tests {
         // of frame 0 is z at the bind height (lift applied), rotation
         // Rz(+90°) (qw ≈ cos 45°), translation rotated: t = [-y, x, z] from
         // the file (−0.3677, 0.2353, 2.884).
-        let (duration, _, keys) = build_clip_keys(&mdl, &bytes, 0).expect("seq0 keys");
+        let (duration, _, keys) =
+            build_clip_keys(&mdl, &bytes, 0, &sole_vertices(&mdl)).expect("seq0 keys");
         assert!(duration > 0.0);
         assert_eq!(keys[0], f32::from_bits(0), "first key — bone 0");
         assert!(
@@ -3504,7 +3552,7 @@ mod tests {
         // Include additional cycles authored on top of the original rig.
         for i in 0..mdl.sequences.len() {
             assert!(
-                build_clip_keys(&mdl, &bytes, i).is_some(),
+                build_clip_keys(&mdl, &bytes, i, &sole_vertices(&mdl)).is_some(),
                 "seq {i} ('{}') keys",
                 mdl.sequences[i].label
             );
@@ -3905,6 +3953,26 @@ mod tests {
     }
 
     #[test]
+    fn player_clips_preserve_sequence_order_and_socket_keys() {
+        let Some((mut mdl, bytes)) = nikita_mdl() else {
+            return;
+        };
+        normalize_player_rig(&mut mdl, &bytes);
+        mdl.sequences.truncate(9);
+        let raw = sole_vertices(&mdl);
+        let mut next = 0;
+        prepare_clips(&mdl, &bytes, |index, result| {
+            assert_eq!(index, next);
+            let expected = build_clip_keys(&mdl, &bytes, index, &raw).unwrap();
+            let actual = result.unwrap();
+            assert_eq!((actual.0, actual.1), (expected.0, expected.1));
+            assert!(actual.2 == expected.2, "sequence {index} changed keys");
+            next += 1;
+        });
+        assert_eq!(next, mdl.sequences.len());
+    }
+
+    #[test]
     fn clip_keys_match_ground_truth() {
         let Some((mdl, bytes)) = fan_mdl() else {
             return;
@@ -3921,7 +3989,8 @@ mod tests {
             );
         }
         // idle: duration = 1 frame / 30 fps.
-        let (duration, track_count, keys) = build_clip_keys(&mdl, &bytes, 0).unwrap();
+        let (duration, track_count, keys) =
+            build_clip_keys(&mdl, &bytes, 0, &sole_vertices(&mdl)).unwrap();
         assert!((duration - 1.0 / 30.0).abs() < 1e-5);
         assert_eq!(track_count, 8);
         assert_eq!(keys.len(), 8 * 12, "1 frame: one key per bone");
@@ -3938,7 +4007,7 @@ mod tests {
         // Looping 'low' (GoldSrc): the authored frame 107 duplicates frame 0,
         // the cycle runs over 106 frames; the last key of bone 0 is the wrap
         // at t = duration with the frame-0 pose (106 frames + 1 wrap).
-        let (duration, _, keys) = build_clip_keys(&mdl, &bytes, 1).unwrap();
+        let (duration, _, keys) = build_clip_keys(&mdl, &bytes, 1, &sole_vertices(&mdl)).unwrap();
         assert!((duration - 106.0 / 20.0).abs() < 1e-4);
         let keys_per_bone = 107 * 12; // bone 0 is animated (yaw): 107 keys
         let root_keys = &keys[..12];
@@ -4142,7 +4211,8 @@ mod tests {
                 let base = mdl.sequences[seq].animindex;
                 let z_off = u16::from_le_bytes(bytes[base + 4..base + 6].try_into().unwrap());
                 assert_ne!(z_off, 0, "{label} '{seq_label}': root z not animated");
-                let (_, _, keys) = build_clip_keys(&mdl, &bytes, seq).expect("clip keys");
+                let (_, _, keys) =
+                    build_clip_keys(&mdl, &bytes, seq, &sole_vertices(&mdl)).expect("clip keys");
                 // Keys come in per-track blocks (bone-major):
                 // [track(i32), time, t3, q4, scale3].
                 let mut tracks: Vec<Vec<usize>> = vec![Vec::new(); mdl.bones.len()];

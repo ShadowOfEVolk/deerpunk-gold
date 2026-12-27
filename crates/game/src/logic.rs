@@ -790,9 +790,8 @@ impl Logic {
                     Action::Relay(outputs(entity, e, Use::of(e)))
                 }
                 "trigger_once" | "trigger_multiple" | "world_items" | "item_suit"
-                | "item_battery" | "item_healthkit" | "item_longjump" | "weaponbox" => {
-                    Action::Relay(outputs(entity, e, Use::Toggle))
-                }
+                | "item_battery" | "item_healthkit" | "item_longjump" | "item_antidote"
+                | "item_sodacan" | "weaponbox" => Action::Relay(outputs(entity, e, Use::Toggle)),
                 class if class.starts_with("weapon_") || class.starts_with("ammo_") => {
                     Action::Relay(outputs(entity, e, Use::Toggle))
                 }
@@ -1176,6 +1175,172 @@ impl Logic {
     pub fn activate(&mut self, index: usize) {
         self.apply(index, Use::Toggle, usize::MAX, true);
     }
+
+    /// Runtime mover state mirrored to the server's ECS components: what a
+    /// publish writes out and a restore reads back. Doors report travel
+    /// fraction, motion direction and the pending close timer (-1 = none).
+    pub fn door_state(&self, entity: usize) -> Option<(f32, bool, f32)> {
+        let d = self.doors.iter().find(|d| d.entity == entity)?;
+        Some((
+            d.fraction,
+            d.opening,
+            if d.close_in.is_finite() {
+                d.close_in.max(0.)
+            } else {
+                -1.
+            },
+        ))
+    }
+
+    /// Adopt door travel mid-open or mid-close; a negative timer parks it.
+    pub fn set_door_state(&mut self, entity: usize, fraction: f32, opening: bool, close_in: f32) {
+        let Some(d) = self.doors.iter_mut().find(|d| d.entity == entity) else {
+            return;
+        };
+        d.fraction = fraction.clamp(0., 1.);
+        d.opening = opening;
+        d.close_in = if close_in >= 0. {
+            close_in
+        } else {
+            f32::INFINITY
+        };
+    }
+
+    /// Current route speed, corner wait, cruise ceiling and gun-target health.
+    pub fn train_state(&self, entity: usize) -> Option<(f32, f32, f32, i32)> {
+        let Action::Train(i) = self.actions.get(entity)? else {
+            return None;
+        };
+        let t = &self.trains[*i];
+        Some((
+            t.speed,
+            t.wait,
+            t.cruise,
+            t.target.as_ref().map_or(1, |t| t.health),
+        ))
+    }
+
+    pub fn set_train_state(
+        &mut self,
+        entity: usize,
+        speed: f32,
+        wait: f32,
+        cruise: f32,
+        health: i32,
+    ) {
+        let Some(Action::Train(i)) = self.actions.get(entity) else {
+            return;
+        };
+        let t = &mut self.trains[*i];
+        t.speed = speed;
+        t.wait = wait;
+        t.cruise = cruise.max(1.);
+        if let Some(target) = &mut t.target {
+            target.health = health.max(1);
+        }
+    }
+
+    /// Swing phase and running flag of a pendulum brush.
+    pub fn pendulum_state(&self, entity: usize) -> Option<(f32, bool)> {
+        let Action::Pendulum(i) = self.actions.get(entity)? else {
+            return None;
+        };
+        let p = &self.pendulums[*i];
+        Some((p.elapsed, p.active))
+    }
+
+    pub fn set_pendulum_state(&mut self, entity: usize, elapsed: f32, active: bool) {
+        let Some(Action::Pendulum(i)) = self.actions.get(entity) else {
+            return;
+        };
+        let p = &mut self.pendulums[*i];
+        p.elapsed = elapsed.max(0.);
+        p.active = active;
+    }
+
+    pub fn rotor_is_on(&self, entity: usize) -> Option<bool> {
+        let Action::Rotor(m) = self.actions.get(entity)? else {
+            return None;
+        };
+        Some(self.rotors.get(m)?.3)
+    }
+
+    pub fn set_rotor_on(&mut self, entity: usize, on: bool) {
+        let Some(Action::Rotor(m)) = self.actions.get(entity) else {
+            return;
+        };
+        if let Some(r) = self.rotors.get_mut(m) {
+            r.3 = on;
+        }
+    }
+
+    pub fn conveyor_reversed(&self, model: u32) -> bool {
+        self.reversed.contains(&model)
+    }
+
+    pub fn set_conveyor(&mut self, model: u32, reversed: bool) {
+        if reversed {
+            self.reversed.insert(model);
+        } else {
+            self.reversed.remove(&model);
+        }
+    }
+
+    /// Switchable brush visibility, mirroring the wall toggle action: only an
+    /// actual flip records a visibility change.
+    pub fn set_wall(&mut self, model: u32, visible: bool) {
+        if self.removed.contains(&model) == !visible {
+            return;
+        }
+        if visible {
+            self.removed.remove(&model);
+        } else {
+            self.removed.insert(model);
+        }
+        self.wall_changes.push(model);
+    }
+
+    /// Manual and automatic track lifts: motion flags and travel fraction.
+    /// Restoring mid-transfer loses the carried train's brush-space seat.
+    pub fn lift_state(&self, model: u32) -> Option<(bool, bool, f32)> {
+        let l = self.lifts.iter().find(|l| l.model == model)?;
+        Some((l.moving, l.descending, l.fraction))
+    }
+
+    pub fn set_lift_state(&mut self, model: u32, moving: bool, descending: bool, fraction: f32) {
+        let Some(l) = self.lifts.iter_mut().find(|l| l.model == model) else {
+            return;
+        };
+        l.moving = moving;
+        l.descending = descending;
+        l.fraction = fraction.clamp(0., 1.);
+    }
+
+    pub fn relay_armed(&self, entity: usize) -> bool {
+        !self.disabled.contains(&entity)
+    }
+
+    pub fn set_relay_armed(&mut self, entity: usize, armed: bool) {
+        if armed {
+            self.disabled.remove(&entity);
+        } else {
+            self.disabled.insert(entity);
+        }
+    }
+
+    /// Continuous current zones (trigger_push): on until toggled off.
+    pub fn zone_active(&self, entity: usize) -> bool {
+        !self.inactive.contains(&entity)
+    }
+
+    pub fn set_zone_active(&mut self, entity: usize, on: bool) {
+        if on {
+            self.inactive.remove(&entity);
+        } else {
+            self.inactive.insert(entity);
+        }
+    }
+
     pub fn take_changelevel(&mut self) -> Option<String> {
         self.change.take()
     }

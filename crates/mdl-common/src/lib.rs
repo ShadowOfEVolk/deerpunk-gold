@@ -259,7 +259,7 @@ pub const STUDIO_NF_ADDITIVE: u32 = 0x0020;
 pub const STUDIO_NF_UV_COORDS: u32 = 1 << 31;
 
 const BODYPART_SIZE: usize = 76; // name[64] nummodels base modelindex
-const MODEL_SIZE: usize = 112; // name[64] type boundingradius nummesh … normindex …
+pub const MODEL_SIZE: usize = 112; // name[64] type boundingradius nummesh … normindex …
 const MESH_SIZE: usize = 20; // numtris triindex skinref numnorms flags
 
 /// 32-byte legacy basic vertex: position f32×3, normal f32×3, uv f32×2
@@ -528,7 +528,7 @@ impl<'a> Rd<'a> {
 
 /// One decoded stream corner: vertex, normal and the raw `s`/`t` values
 /// (pixel units for ST models, 0..1 floats for `STUDIO_NF_UV_COORDS` ones).
-type Corner = (u16, u16, f32, f32);
+pub type Corner = (u16, u16, f32, f32);
 
 struct RawMesh {
     corners: Vec<Corner>,
@@ -920,13 +920,11 @@ fn parse(data: &[u8], label: &str, basis: StaticBasis) -> Result<StudioModelData
         if group_base == 0 {
             return Err(rd.err(format!("bodypart {i} ({name}) has base 0")));
         }
-        let model_span = rd.span(
-            model_index as usize,
-            nummodels.max(0) as usize * MODEL_SIZE,
-            &format!("bodypart {i} ({name}) submodel array"),
-        )?;
-        let mut models = Vec::with_capacity(nummodels.max(0) as usize);
-        for m in 0..nummodels.max(0) as usize {
+        let model_span = submodel_table(data, model_index, nummodels)
+            .ok_or_else(|| rd.err(format!("bodypart {i} ({name}) invalid submodel array")))?;
+        let nummodels = model_span.len() / MODEL_SIZE;
+        let mut models = Vec::with_capacity(nummodels);
+        for m in 0..nummodels {
             let mbase = m * MODEL_SIZE;
             let nummesh =
                 i32::from_le_bytes(model_span[mbase + 72..mbase + 76].try_into().unwrap());
@@ -1024,14 +1022,15 @@ fn parse(data: &[u8], label: &str, basis: StaticBasis) -> Result<StudioModelData
                 let half_uv = skins.first().is_some_and(|row| {
                     textures[row[skinref] as usize].flags & STUDIO_NF_UV_COORDS != 0
                 });
-                let (corners, tris) =
-                    decode_tri_stream(&rd, triindex as usize, numverts, numnorms, half_uv)?;
-                if tris.len() != numtris as usize {
-                    return Err(rd.err(format!(
-                        "bodypart {i} submodel {m} mesh {k}: stream decodes to {} triangles, header says {numtris}",
-                        tris.len()
-                    )));
-                }
+                let (corners, tris) = decode_tri_stream(
+                    data,
+                    label,
+                    triindex as usize,
+                    numverts,
+                    numnorms,
+                    half_uv,
+                    numtris as usize,
+                )?;
                 meshes.push(RawMesh {
                     corners,
                     tris,
@@ -1048,7 +1047,7 @@ fn parse(data: &[u8], label: &str, basis: StaticBasis) -> Result<StudioModelData
         bodyparts_raw.push(RawBodypart {
             name,
             base: group_base,
-            nummodels: nummodels.max(0) as u32,
+            nummodels: nummodels as u32,
             models,
         });
     }
@@ -1201,13 +1200,16 @@ fn half_to_float(h: u16) -> f32 {
 /// `(vertex, normal, s, t)`. UVs are signed `i16` pixels or normalized
 /// binary16 values when `half_uv` is set. Strip→list conversion alternates the
 /// vertex order so every triangle keeps the strip's single orientation.
-fn decode_tri_stream(
-    rd: &Rd,
+pub fn decode_tri_stream(
+    data: &[u8],
+    label: &str,
     start: usize,
     num_verts: usize,
     num_norms: usize,
     half_uv: bool,
+    numtris: usize,
 ) -> Result<(Vec<Corner>, Vec<[u16; 3]>), String> {
+    let rd = Rd { data, label };
     let decode_uv = |bytes| {
         if half_uv {
             half_to_float(u16::from_le_bytes(bytes))
@@ -1227,6 +1229,9 @@ fn decode_tri_stream(
         let fan = count < 0;
         let len = count.unsigned_abs() as usize;
         let first = corners.len();
+        if first + len > usize::from(u16::MAX) + 1 {
+            return Err(rd.err(format!("triangle stream at {start}: too many corners")));
+        }
         for _ in 0..len {
             let quad: [u8; 8] = rd.span(pos, 8, "triangle command")?.try_into().unwrap();
             pos += 8;
@@ -1246,22 +1251,47 @@ fn decode_tri_stream(
             }
             corners.push((vi, ni, s, t));
         }
-        let idx: Vec<usize> = (first..corners.len()).collect();
-        if fan {
-            for i in 1..idx.len().saturating_sub(1) {
-                tris.push([idx[0] as u16, idx[i] as u16, idx[i + 1] as u16]);
-            }
-        } else {
-            for (i, w) in idx.windows(3).enumerate() {
-                if i % 2 == 0 {
-                    tris.push([w[0] as u16, w[1] as u16, w[2] as u16]);
-                } else {
-                    tris.push([w[1] as u16, w[0] as u16, w[2] as u16]);
-                }
-            }
+        for i in 2..len {
+            let c = (first + i) as u16;
+            tris.push(if fan {
+                [first as u16, c - 1, c]
+            } else if i % 2 == 0 {
+                [c - 2, c - 1, c]
+            } else {
+                [c - 1, c - 2, c]
+            });
         }
     }
+    // Some exporters count strip connectors, others only solid triangles.
+    // Retain the original corner indices, UV seams and alternating winding.
+    let decoded = tris.len();
+    if decoded > numtris && numtris != 0 {
+        tris.retain(|tri| {
+            let [a, b, c] = tri.map(|i| corners[usize::from(i)].0);
+            a != b && b != c && a != c
+        });
+    }
+    if tris.len() != numtris {
+        return Err(rd.err(format!(
+            "triangle stream at {start}: decoded {decoded} triangles ({} retained), header says {numtris}",
+            tris.len()
+        )));
+    }
     Ok((corners, tris))
+}
+
+/// A virtual bodygroup can declare a 16-bit selector but store just one
+/// empty `blank` descriptor. Never extend that exception to truncated tables.
+pub fn submodel_table(data: &[u8], offset: i32, count: i32) -> Option<&[u8]> {
+    let data = data.get(usize::try_from(offset).ok()?..)?;
+    let size = usize::try_from(count).ok()?.checked_mul(MODEL_SIZE)?;
+    if count == 1 << 16 && data.starts_with(b"blank\0") {
+        let desc = data.get(..MODEL_SIZE)?;
+        if desc[64..].iter().all(|&byte| byte == 0) {
+            return Some(desc);
+        }
+    }
+    data.get(..size)
 }
 
 impl StudioResolved {
@@ -1393,6 +1423,52 @@ impl StudioTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn command(vertices: &[u16], fan: bool) -> Vec<u8> {
+        let len = vertices.len() as i16;
+        let mut data = (if fan { -len } else { len }).to_le_bytes().to_vec();
+        for &v in vertices {
+            data.extend_from_slice(&v.to_le_bytes());
+            data.extend_from_slice(&[0; 6]);
+        }
+        data.extend_from_slice(&[0; 2]);
+        data
+    }
+
+    #[test]
+    fn strip_connectors_preserve_corner_indices_and_winding() {
+        let data = command(&[0, 1, 2, 2, 3, 4], false);
+        let (_, solid) = decode_tri_stream(&data, "strip", 0, 5, 1, false, 2).unwrap();
+        assert_eq!(solid, [[0, 1, 2], [4, 3, 5]]);
+        let (_, all) = decode_tri_stream(&data, "strip", 0, 5, 1, false, 4).unwrap();
+        assert_eq!(all, [[0, 1, 2], [2, 1, 3], [2, 3, 4], [4, 3, 5]]);
+        for invalid in [0, 1, 3, 5] {
+            assert!(decode_tri_stream(&data, "strip", 0, 5, 1, false, invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn fan_keeps_center_and_checks_indices() {
+        let data = command(&[2, 0, 1, 3], true);
+        for half in [false, true] {
+            let (_, tris) = decode_tri_stream(&data, "fan", 0, 4, 1, half, 2).unwrap();
+            assert_eq!(tris, [[0, 1, 2], [0, 2, 3]]);
+            assert!(decode_tri_stream(&data, "fan", 0, 3, 1, half, 2).is_err());
+            assert!(decode_tri_stream(&data, "fan", 0, 4, 0, half, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn virtual_bodygroup_requires_a_complete_empty_descriptor() {
+        let mut desc = [0; MODEL_SIZE];
+        desc[..6].copy_from_slice(b"blank\0");
+        assert_eq!(submodel_table(&desc, 0, 65536), Some(desc.as_slice()));
+        assert!(submodel_table(&desc, 0, 2).is_none());
+        assert!(submodel_table(&desc, 1, 65536).is_none());
+        assert!(submodel_table(&desc, -1, 65536).is_none());
+        desc[72] = 1;
+        assert!(submodel_table(&desc, 0, 65536).is_none());
+    }
 
     #[test]
     fn half_to_float_normals_and_signed_zero() {

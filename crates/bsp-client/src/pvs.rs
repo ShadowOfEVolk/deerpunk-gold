@@ -25,6 +25,42 @@ use deerpunk_engine_sdk::engine::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_sdk::{Component, EngineApi};
 use gold_bsp_common::pvs::{Pvs, LEAF_ALWAYS, LEAF_NOT_IN_TREE};
 
+fn expand_row(row: &mut [u64], vis: &[u64], group_leafs: &[u32]) {
+    for (word, leaves) in row.iter_mut().zip(group_leafs.chunks(64)) {
+        let mut bits = 0u64;
+        for (bit, &leaf) in leaves.iter().enumerate() {
+            let visible = leaf == LEAF_ALWAYS
+                || vis
+                    .get((leaf / 64) as usize)
+                    .is_some_and(|mask| mask & (1u64 << (leaf % 64)) != 0);
+            bits |= (visible as u64) << bit;
+        }
+        *word = bits;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_high_clusters_and_always_groups_keep_group_bit_order() {
+        let mut row = [0];
+        expand_row(
+            &mut row,
+            &[1, 0, 4],
+            &[130, 1, LEAF_ALWAYS, 0, 130, LEAF_NOT_IN_TREE],
+        );
+        assert_eq!(row, [0b011101]);
+        let mut leaves = [1; 65];
+        leaves[63] = 0;
+        leaves[64] = LEAF_ALWAYS;
+        let mut row = [0; 2];
+        expand_row(&mut row, &[1], &leaves);
+        assert_eq!(row, [1 << 63, 1]);
+    }
+}
+
 /// Client-side worldspawn state (one per map).
 pub struct WorldPvs {
     /// The map plan: per-leaf visible-leaf masks + the viewer-leaf tree.
@@ -83,18 +119,8 @@ impl WorldPvs {
         let Some(pvs) = self.pvs.as_ref() else {
             return;
         };
-        // Group → indices of the groups of this leaf (for row expansion).
-        let mut leaf_groups: std::collections::HashMap<u32, Vec<u32>> = Default::default();
-        let mut always_groups: Vec<u32> = Vec::new();
-        for (g, &leaf) in group_leafs.iter().enumerate() {
-            if leaf == LEAF_ALWAYS {
-                always_groups.push(g as u32);
-            } else {
-                leaf_groups.entry(leaf).or_default().push(g as u32);
-            }
-        }
-        // Cluster row c: bits of every group whose cluster is visible from c,
-        // plus the bits of the "always" groups (visible from anywhere).
+        // Build group words directly from the source cluster bits. Cluster
+        // indices can exceed the group count; their word ranges are unrelated.
         self.all_row = vec![0u64; self.words];
         for (w, word) in self.all_row.iter_mut().enumerate() {
             let bits = (group_count.saturating_sub((w * 64) as u32)).min(64);
@@ -105,27 +131,21 @@ impl WorldPvs {
             };
         }
         self.rows = vec![0u64; pvs.num_clusters as usize * self.words];
-        for c in 0..pvs.num_clusters as usize {
-            let row = &mut self.rows[c * self.words..(c + 1) * self.words];
+        if self.words == 0 {
+            return;
+        }
+        let mut previous = None;
+        for (c, row) in self.rows.chunks_exact_mut(self.words).enumerate() {
             let vis = pvs.mask_for_leaf(c as u32);
-            for (w, &vis_word) in vis.iter().enumerate() {
-                if w >= self.words {
-                    break;
-                }
-                let mut b = vis_word;
-                while b != 0 {
-                    let leaf = w as u32 * 64 + b.trailing_zeros();
-                    b &= b - 1;
-                    if let Some(group_bits) = leaf_groups.get(&leaf) {
-                        for &g in group_bits {
-                            row[(g / 64) as usize] |= 1u64 << (g % 64);
-                        }
-                    }
+            // Adjacent leaves often have identical fat-PVS masks.
+            if let Some((last_vis, last_row)) = previous {
+                if vis == last_vis {
+                    row.copy_from_slice(last_row);
+                    continue;
                 }
             }
-            for &g in &always_groups {
-                row[(g / 64) as usize] |= 1u64 << (g % 64);
-            }
+            expand_row(row, vis, group_leafs);
+            previous = Some((vis, &*row));
         }
     }
 

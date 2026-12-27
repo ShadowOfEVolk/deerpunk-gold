@@ -153,7 +153,7 @@ impl WorldLight {
         }
     }
 
-    fn from_bytes(data: &[u8]) -> Result<Self, String> {
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
         let lumps = bsp_header(data)?;
         let lighting_bytes = tex_lump_bytes(data, lumps[LUMP_LIGHTING]);
         if lighting_bytes.is_empty() {

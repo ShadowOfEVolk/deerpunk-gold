@@ -244,6 +244,7 @@ pub fn load_studio_model(
     model: &str,
     basis: gold_mdl_common::StaticBasis,
 ) -> StudioVisual {
+    let start = std::time::Instant::now();
     let data = match gold_mdl_common::load_in_basis(model, basis) {
         Ok(data) => data,
         Err(e) => {
@@ -251,6 +252,8 @@ pub fn load_studio_model(
             return StudioVisual::poisoned();
         }
     };
+    let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mut upload = std::time::Duration::ZERO;
     if data.skins.is_empty() {
         log::error!("[gold-mdl] studio model '{model}': empty skin table");
         return StudioVisual::poisoned();
@@ -355,6 +358,7 @@ pub fn load_studio_model(
                     // uploaded texture.
                     let tex_uri = format!("mdl://{model}#tex:{tex_i}");
                     if tex_uploaded.insert(tex_uri.clone()) {
+                        let t = std::time::Instant::now();
                         if let Err(e) = api
                             .textures
                             .update_texture_fmt(&tex_uri, tex.width, tex.height, &tex.rgba, 0)
@@ -363,6 +367,7 @@ pub fn load_studio_model(
                             tex_uploaded.remove(&tex_uri);
                             return StudioVisual::poisoned();
                         }
+                        upload += t.elapsed();
                     }
                     // Texture flags → shader variant. STUDIO_NF_ADDITIVE: full
                     // additive part, no opacity prop needed. STUDIO_NF_CHROME:
@@ -481,6 +486,7 @@ pub fn load_studio_model(
     // hands the handle to the next entity of the same model (stale handle →
     // the mesh is skipped). The map flush clears the registry, releasing it.
     api.mesh.pin(mesh);
+    log::info!("[map-load] static_mdl={model} textures={} decode_ms={decode_ms:.2} upload_ms={:.2} visual_ms={:.2}",data.textures.len(),upload.as_secs_f64()*1000.0,start.elapsed().as_secs_f64()*1000.0);
     StudioVisual {
         mesh,
         tables,

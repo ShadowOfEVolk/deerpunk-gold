@@ -124,6 +124,17 @@ enum Hull {
     Duck,
 }
 
+/// Per-pawn physics between commands. Collision geometry, crates and the
+/// volume index stay in the single map-owned `Walk`.
+#[derive(Default)]
+pub struct PawnMotion {
+    motion: Movement,
+    ground: Option<u32>,
+    impact: Option<(u32, f32)>,
+    support: Option<Support>,
+    long_jump: bool,
+}
+
 pub struct Walk {
     hulls: PlayerHulls,
     environment: Environment,
@@ -555,7 +566,24 @@ impl Walk {
         }
     }
 
+    /// Exchange the active pawn without resetting moving-platform contacts.
+    /// Call between command batches, after draining water damage.
+    pub fn swap_pawn(&mut self, pawn: &mut PawnMotion) {
+        use std::mem::swap;
+        swap(&mut self.motion, &mut pawn.motion);
+        swap(&mut self.ground, &mut pawn.ground);
+        swap(&mut self.impact, &mut pawn.impact);
+        swap(&mut self.support, &mut pawn.support);
+        swap(&mut self.long_jump, &mut pawn.long_jump);
+        self.environment.reset();
+    }
+
     pub fn before_step(&mut self, logic: &Logic) {
+        self.before_player(logic);
+        self.before_crates(logic);
+    }
+
+    pub(crate) fn before_player(&mut self, logic: &Logic) {
         self.impact = None;
         let support = |model| logic.pose(model).map(|pose| Support { model, pose });
         // Tracktrain riders already move in local space in Logic::eye.
@@ -576,6 +604,10 @@ impl Walk {
         } else {
             None
         };
+    }
+
+    pub(crate) fn before_crates(&mut self, logic: &Logic) {
+        let support = |model| logic.pose(model).map(|pose| Support { model, pose });
         self.crates
             .sort_unstable_by(|a, b| a.center(logic).z.total_cmp(&b.center(logic).z));
         for i in 0..self.crates.len() {

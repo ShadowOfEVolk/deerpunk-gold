@@ -28,7 +28,7 @@ impl Cab {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Target {
     source: usize,
-    health: i32,
+    pub(super) health: i32,
     max_health: i32,
     message: String,
 }
@@ -57,8 +57,8 @@ pub(super) struct Pendulum {
     half_arc: f32,
     frequency: f32,
     damping: f32,
-    elapsed: f32,
-    active: bool,
+    pub(super) elapsed: f32,
+    pub(super) active: bool,
     return_home: bool,
 }
 

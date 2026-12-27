@@ -1,6 +1,6 @@
 use crate::{
     logic::{flags, Logic, Seat},
-    ride::next_map,
+    ride::{is_sandbox, next_map, sandbox_entities},
     walk::{Movement, Walk, EYE, HALF},
 };
 use glam::{Quat, Vec3};
@@ -72,6 +72,7 @@ struct Trigger {
     flags: u32,
     wait: f32,
     cooldown: f32,
+    armed: bool,
     destination: Option<(Vec3, f32)>,
 }
 
@@ -115,14 +116,39 @@ fn landmark(entities: &[EntityKv], name: &str) -> Result<Vec3, String> {
 
 impl Level {
     pub fn load(path: &Path, transfer: Option<&Transfer>) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut entities = entities_from_bytes(&bytes)?;
+        Self::load_with(path, transfer, |_| {})
+    }
+
+    /// [`Self::load`] with a game hook: `configure` applies instance defaults
+    /// without changing source indices before [`Logic`] and [`Walk`]
+    /// are constructed from it. The native sandbox world (`maps/sandbox.bsp`
+    /// that is not on disk) needs no BSP: a flat floor at z=0 comes with the
+    /// collision hulls and only the spawn entities are declared.
+    pub fn load_with(
+        path: &Path,
+        transfer: Option<&Transfer>,
+        configure: impl FnOnce(&mut [EntityKv]),
+    ) -> Result<Self, String> {
+        let (mut entities, bounds, crc, hulls) = if is_sandbox(path) {
+            (
+                sandbox_entities(),
+                HashMap::new(),
+                0,
+                PlayerHulls::flat_floor(),
+            )
+        } else {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let bounds: HashMap<_, _> = model_bounds_from_bytes(&bytes)?
+                .into_iter()
+                .enumerate()
+                .map(|(i, (lo, hi))| (i as u32, (Vec3::from_array(lo), Vec3::from_array(hi))))
+                .collect();
+            let hulls = PlayerHulls::from_bytes(&bytes)?;
+            let crc = crc32fast::hash(&bytes);
+            (entities_from_bytes(&bytes)?, bounds, crc, hulls)
+        };
         let bsp_entity_count = entities.len();
-        let bounds: HashMap<_, _> = model_bounds_from_bytes(&bytes)?
-            .into_iter()
-            .enumerate()
-            .map(|(i, (lo, hi))| (i as u32, (Vec3::from_array(lo), Vec3::from_array(hi))))
-            .collect();
+        configure(&mut entities);
         let mut logic = Logic::new(&entities, &bounds)?;
         if let Some(t) = transfer {
             let base = landmark(&entities, &t.landmark)?;
@@ -232,20 +258,21 @@ impl Level {
                         flags: bits,
                         wait,
                         cooldown: 0.,
+                        armed: true,
                         destination,
                     });
                 }
                 _ => {}
             }
         }
-        let mut walk = Walk::new(PlayerHulls::from_bytes(&bytes)?, &entities, &bounds);
+        let mut walk = Walk::new(hulls, &entities, &bounds);
         if let Some(t) = transfer {
             walk.restore_movement(t.movement);
         }
         walk.snap_to_floor(&mut logic);
         Ok(Self {
             path: path.into(),
-            bsp_crc: crc32fast::hash(&bytes),
+            bsp_crc: crc,
             bsp_entity_count,
             bounds,
             transitions,
@@ -304,6 +331,28 @@ impl Level {
         }
         self.autosave = false;
         self.walk.restore_movement(state.movement);
+    }
+
+    /// Keep spent triggers in source order so an inspector can re-arm one.
+    pub fn touch_state(&self, source: usize) -> Option<(bool, f32, f32)> {
+        let i = self
+            .triggers
+            .binary_search_by_key(&source, |t| t.zone.entity)
+            .ok()?;
+        let t = &self.triggers[i];
+        Some((t.armed, t.wait, t.cooldown))
+    }
+
+    pub fn set_touch_state(&mut self, source: usize, armed: bool, wait: f32, cooldown: f32) {
+        if let Ok(i) = self
+            .triggers
+            .binary_search_by_key(&source, |t| t.zone.entity)
+        {
+            let t = &mut self.triggers[i];
+            t.armed = armed;
+            t.wait = wait;
+            t.cooldown = cooldown.max(0.);
+        }
     }
 
     pub fn take_autosave(&mut self) -> bool {
@@ -369,6 +418,13 @@ impl Level {
     /// command with the command duration (`settle` drains the crate carry
     /// itself, so later commands never carry twice).
     pub fn step_world(&mut self, dt: f32) {
+        self.prepare_player(dt);
+        self.advance_movers(dt);
+    }
+
+    /// Touch volumes and snapshot the active pawn's support. Advance shared
+    /// cooldowns on the first pawn only (pass zero for subsequent pawns).
+    pub fn prepare_player(&mut self, dt: f32) {
         let center = self.logic.eye() - self.walk.eye_offset();
         let half = self.walk.half();
         for zone in &self.automatic {
@@ -381,10 +437,13 @@ impl Level {
             }
         }
         let mut teleported = false;
-        self.triggers.retain_mut(|t| {
-            t.cooldown -= dt;
+        for t in &mut self.triggers {
+            if !t.armed {
+                continue;
+            }
+            t.cooldown = (t.cooldown - dt).max(0.);
             if t.cooldown > 0. {
-                return true;
+                continue;
             }
             let Volume { entity, lo, hi } = t.zone;
             let player = t.flags & 2 == 0 && !teleported && overlaps(center, half, lo, hi);
@@ -396,11 +455,11 @@ impl Level {
                         && model(&self.entities[b.entity]).is_some_and(|m| self.logic.solid(m))
                 });
             if !player && !pushed {
-                return true;
+                continue;
             }
             let e = &self.entities[entity];
             if !self.logic.enabled(e) {
-                return true;
+                continue;
             }
             if let Some((pos, yaw)) = t.destination {
                 if player {
@@ -413,10 +472,15 @@ impl Level {
             } else {
                 self.logic.activate(entity);
             }
-            t.cooldown = t.wait;
-            t.wait >= 0.
-        });
-        self.walk.before_step(&self.logic);
+            t.cooldown = t.wait.max(0.);
+            t.armed = t.wait >= 0.;
+        }
+        self.walk.before_player(&self.logic);
+    }
+
+    /// Once per server tick, after all pawns have touched the old poses.
+    pub fn advance_movers(&mut self, dt: f32) {
+        self.walk.before_crates(&self.logic);
         self.logic.step(dt);
     }
 
@@ -637,5 +701,68 @@ mod tests {
         let restored = entry.logic.eye() - landmark(&entry.entities, &next.landmark).unwrap();
         assert!(restored.truncate().distance(offset.truncate()) < 0.01);
         assert!(entry.transition().unwrap().is_none());
+    }
+
+    fn sandbox_path() -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("gold-sandbox-{}", std::process::id()))
+            .join("maps/sandbox.bsp")
+    }
+
+    // The no-BSP sandbox: a virtual maps/sandbox.bsp loads a native empty
+    // world, grounds the player on the flat floor at z=0 facing +X, and
+    // never touches the filesystem for a BSP.
+    #[test]
+    fn sandbox_loads_without_a_bsp_and_grounds_the_player() {
+        let path = sandbox_path();
+        assert!(is_sandbox(&path));
+        let mut level = Level::load(&path, None).unwrap();
+        assert!(!path.is_file(), "no fake sandbox file may be created");
+        assert_eq!(level.bsp_entity_count, 2);
+        assert_eq!(level.bsp_crc, 0);
+        assert!(level.logic.train_origin().is_none());
+        for _ in 0..10 {
+            level.step(1. / 60.);
+        }
+        let eye = level.logic.eye();
+        assert!(
+            (eye.z - HALF.z - EYE.z).abs() < 0.1,
+            "eye above floor: {eye:?}"
+        );
+        assert!((level.logic.yaw()).abs() < 1e-6, "facing +X");
+        for _ in 0..30 {
+            level.step(1. / 60.);
+            level.walk.advance(&mut level.logic, 0.5, 0., 0., 1. / 60.);
+        }
+        let moved = level.logic.eye().x - eye.x;
+        assert!(moved > 40., "ran along +X: {moved}");
+        let grounded = level.logic.eye();
+        assert!(
+            (grounded.z - HALF.z - EYE.z).abs() < 0.1,
+            "still on the floor: {grounded:?}"
+        );
+    }
+
+    // `load_with` rewrites the entity list before Logic and Walk are built:
+    // moving the spawn moves the player, and the BSP entity count stays the
+    // parsed (pre-configure) count.
+    #[test]
+    fn load_with_configures_entities_before_the_simulation() {
+        let path = sandbox_path();
+        let level = Level::load_with(&path, None, |entities| {
+            let spawn = entities
+                .iter_mut()
+                .find(|e| e.get("classname").map(String::as_str) == Some("info_player_start"))
+                .expect("sandbox spawn present");
+            spawn.insert("origin".to_owned(), "256 0 37".to_owned());
+        })
+        .unwrap();
+        assert_eq!(level.bsp_entity_count, 2);
+        let mut level = level;
+        for _ in 0..10 {
+            level.step(1. / 60.);
+        }
+        let eye = level.logic.eye();
+        assert!((eye.x - 256.).abs() < 2., "configured spawn: {eye:?}");
     }
 }

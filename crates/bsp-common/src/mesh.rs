@@ -30,15 +30,14 @@ pub fn model_mesh(bsp_path: &Path, model_index: u32) -> Result<Mesh, String> {
 /// (oldlifehome) the miptex list has no clip/sky/trigger textures, so the
 /// filter is a no-op; maps that use CLIP brushes would need a physics-only
 /// walk that keeps them.
-pub fn map_trimesh(bsp_path: &Path) -> Result<(Vec<[f32; 3]>, Vec<u32>), String> {
-    let data = std::fs::read(bsp_path).map_err(|e| format!("{}: {e}", bsp_path.display()))?;
-    let lumps = bsp_header(&data)?;
-    let models = lump_table(&data, lumps[LUMP_MODELS], MODEL_SIZE)?;
+pub(crate) fn trimesh_from_bytes(data: &[u8]) -> Result<(Vec<[f32; 3]>, Vec<u32>), String> {
+    let lumps = bsp_header(data)?;
+    let models = lump_table(data, lumps[LUMP_MODELS], MODEL_SIZE)?;
 
     let mut verts: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     for mi in 0..models.len() {
-        match model_mesh_from_bytes(&data, mi as u32) {
+        match model_mesh_from_bytes(data, mi as u32) {
             Ok(mesh) => {
                 let base = verts.len() as u32;
                 verts.extend_from_slice(&mesh.positions);
@@ -55,9 +54,7 @@ pub fn map_trimesh(bsp_path: &Path) -> Result<(Vec<[f32; 3]>, Vec<u32>), String>
     Ok((verts, indices))
 }
 
-/// Entities lump (lump 0, raw ents text) → key/value blocks, one per entity.
-
-fn model_mesh_from_bytes(data: &[u8], model_index: u32) -> Result<Mesh, String> {
+pub(crate) fn model_mesh_from_bytes(data: &[u8], model_index: u32) -> Result<Mesh, String> {
     let lumps = bsp_header(data)?;
 
     let planes = lump_table(data, lumps[LUMP_PLANES], PLANE_SIZE)?;

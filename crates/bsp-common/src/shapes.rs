@@ -4,8 +4,6 @@
 //! BSP hulls and mesh vertices share the same model-local space. A movable
 //! brush applies the entity transform once, through its kinematic body.
 
-use std::path::Path;
-
 use deerpunk_engine_common::physics::RigidBody;
 use deerpunk_engine_sdk::engine::components::TransformComponent;
 use deerpunk_engine_sdk::engine::physics::{
@@ -16,7 +14,7 @@ use deerpunk_engine_sdk::physics::ColliderPart;
 use deerpunk_engine_sdk::world::WorldApiResolved;
 use deerpunk_engine_sdk::{Component, EngineApi, EntityId};
 
-use crate::{map_trimesh, BrushConvex};
+use crate::{BrushConvex, BspResource};
 
 /// Physics body a brush collider attaches as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,18 +39,18 @@ pub struct BrushShapes {
 
 /// Encode one shape per model-local convex, or the fallback map trimesh
 /// when the world has no hull-0 solid space.
-pub fn generate_shapes(
+pub fn generate_shapes_from_resource(
     api: &EngineApi,
     convexes: &[BrushConvex],
-    bsp_path: &Path,
+    bsp: &BspResource,
 ) -> Option<BrushShapes> {
     if convexes.is_empty() {
-        let (verts, indices) = match map_trimesh(bsp_path) {
+        let (verts, indices) = match bsp.trimesh() {
             Ok(mesh) => mesh,
             Err(e) => {
                 log::error!(
                     "[gold-bsp] map trimesh failed ({}): {e}",
-                    bsp_path.display()
+                    bsp.path().display()
                 );
                 return None;
             }
@@ -170,4 +168,3 @@ pub fn attach_brush_collider(
     world.set(entity, PhysCollider::index(), collider);
     Some(handle)
 }
-

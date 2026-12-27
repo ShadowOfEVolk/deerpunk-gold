@@ -115,8 +115,7 @@ fn wad_files_for(bsp_path: &Path, data: &[u8]) -> Vec<wad::WadFile> {
             for list in ents.iter().filter_map(|e| e.get("wad")) {
                 for part in list.split(';') {
                     let basename = part.trim().rsplit(['/', '\\']).next().unwrap_or_default();
-                    if let Some(name) = Path::new(basename).file_name().and_then(|s| s.to_str())
-                    {
+                    if let Some(name) = Path::new(basename).file_name().and_then(|s| s.to_str()) {
                         names.push(name.to_owned());
                     }
                 }
@@ -162,19 +161,48 @@ pub fn world_visual(bsp_path: &Path) -> Result<WorldVisual, String> {
 /// The callback gets the group name, native width, height and sRGB RGBA8.
 pub fn world_visual_with_textures(
     bsp_path: &Path,
-    upload: impl FnMut(&str, u32, u32, &[u8]) -> Result<(), String>,
+    mut upload: impl FnMut(&str, u32, u32, &[u8]) -> Result<(), String>,
 ) -> Result<WorldVisual, String> {
     let data = std::fs::read(bsp_path).map_err(|e| format!("{}: {e}", bsp_path.display()))?;
-    let wads = wad_files_for(bsp_path, &data);
-    // Deluxemap source, in Xash order: the BSP's XASH v4 extra lump 0, else
-    // a `.dlit` sidecar beside the map (old external method).
-    let deluxe_bytes = lightmap::extra_deluxe_lump(&data)
-        .map(<[u8]>::to_vec)
-        .or_else(|| {
-            let p = bsp_path.with_extension("dlit");
-            std::fs::read(&p).ok().inspect(|_| log::info!("[gold-bsp] using sidecar {}", p.display()))
-        });
-    world_visual_from_bytes(&data, &wads, deluxe_bytes.as_deref(), upload)
+    visual_from_snapshot(bsp_path, &data, |t| {
+        upload(&t.name, t.width, t.height, &t.rgba)
+    })
+}
+
+impl crate::BspResource {
+    /// Geometry-only callers do not retain the decoded albedo set.
+    pub fn visual(&self) -> Result<WorldVisual, String> {
+        visual_from_snapshot(self.path(), self.bytes(), |_| Ok(()))
+    }
+    /// Keep decoded pixels for later publication on the graphics thread.
+    pub fn prepare_visual(&self) -> Result<(WorldVisual, Vec<wad::WadTexture>), String> {
+        let mut textures = Vec::new();
+        let visual = visual_from_snapshot(self.path(), self.bytes(), |t| {
+            textures.push(t);
+            Ok(())
+        })?;
+        Ok((visual, textures))
+    }
+}
+
+fn visual_from_snapshot(
+    bsp_path: &Path,
+    data: &[u8],
+    upload: impl FnMut(wad::WadTexture) -> Result<(), String>,
+) -> Result<WorldVisual, String> {
+    let wads = wad_files_for(bsp_path, data);
+    // Embedded XASH directions take precedence over the sidecar.
+    let sidecar;
+    let deluxe = if let Some(bytes) = lightmap::extra_deluxe_lump(data) {
+        Some(bytes)
+    } else {
+        let p = bsp_path.with_extension("dlit");
+        sidecar = std::fs::read(&p)
+            .ok()
+            .inspect(|_| log::info!("[gold-bsp] using sidecar {}", p.display()));
+        sidecar.as_deref()
+    };
+    world_visual_from_bytes(data, &wads, deluxe, upload)
         .map_err(|e| format!("{}: {e}", bsp_path.display()))
 }
 
@@ -466,7 +494,7 @@ fn world_visual_from_bytes(
     data: &[u8],
     wads: &[wad::WadFile],
     deluxe_bytes: Option<&[u8]>,
-    mut upload: impl FnMut(&str, u32, u32, &[u8]) -> Result<(), String>,
+    mut upload: impl FnMut(wad::WadTexture) -> Result<(), String>,
 ) -> Result<WorldVisual, String> {
     let lumps = bsp_header(data)?;
     let tex_lump = tex_lump_bytes(data, lumps[LUMP_TEXTURES]);
@@ -510,12 +538,18 @@ fn world_visual_from_bytes(
                         let info = if let Some(t) = resolve_entry_pixels(e, tex_lump, wads)
                             .filter(|t| t.width != 0 && t.height != 0)
                         {
-                            upload(&t.name, t.width, t.height, &t.rgba)?;
-                            (t.name, t.width, t.height)
+                            let info = (t.name.clone(), t.width, t.height);
+                            upload(t)?;
+                            info
                         } else {
                             let name = format!("{}:missing", e.name);
                             log::warn!("[gold-bsp] missing texture '{}'", e.name);
-                            upload(&name, 1, 1, &[255; 4])?;
+                            upload(wad::WadTexture {
+                                name: name.clone(),
+                                width: 1,
+                                height: 1,
+                                rgba: vec![255; 4],
+                            })?;
                             (name, 1, 1)
                         };
                         slot.insert(info).clone()
@@ -523,7 +557,19 @@ fn world_visual_from_bytes(
                 }
             }
             // Unknown/unreadable miptex index: name reported as `<unnamed>`.
-            None => ("unnamed:missing".to_owned(), 1, 1),
+            None => {
+                let name = "unnamed:missing";
+                if !resolved.contains_key(name) {
+                    upload(wad::WadTexture {
+                        name: name.into(),
+                        width: 1,
+                        height: 1,
+                        rgba: vec![255; 4],
+                    })?;
+                    resolved.insert(name.into(), (name.into(), 1, 1));
+                }
+                (name.to_owned(), 1, 1)
+            }
         };
         let leaf_keys: Vec<u32> = if f.model != 0 {
             vec![pvs::NO_BIN]

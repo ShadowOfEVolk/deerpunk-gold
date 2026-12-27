@@ -3,7 +3,7 @@ enable wgpu_binding_array;
 #include "internal://shaders/inc/mesh_clip.wgsl"
 #include "internal://shaders/inc/material_data.wgsl"
 #include "internal://shaders/inc/texture_set.wgsl"
-@group(0) @binding(1) var<uniform> bones: array<mat4x4f, 128>;
+#include "internal://shaders/inc/skinning.wgsl"
 struct Varying {
     @builtin(position) pos: vec4f,
     @location(0) uv: vec2f,
@@ -13,7 +13,7 @@ struct Varying {
 @vertex fn vs_main(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f,
                    @location(3) j: vec4u, @location(4) w: vec4f, @builtin(instance_index) slot: u32) -> Varying {
     let mu = mesh_mu_slot(slot);
-    let model = mu.model * (bones[j.x]*w.x + bones[j.y]*w.y + bones[j.z]*w.z + bones[j.w]*w.w);
+    let model = mu.model * skin_matrix(slot, j, w);
     let world = model * vec4f(p, 1.0);
     let normal = normalize((model * vec4f(n, 0.0)).xyz);
     let light = 0.52 + 0.34 * dot(normal, normalize(vec3f(0.35, 0.3, 1.0)));

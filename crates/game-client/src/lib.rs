@@ -9,7 +9,7 @@ pub mod sound;
 pub mod titles;
 
 use deerpunk_engine_sdk::{
-    engine::components::{CameraComponent, Mesh3D, MultiMesh3D, TransformComponent},
+    engine::components::{CameraComponent, Mesh3D, MultiMesh3D, NetworkEntity, TransformComponent},
     input::*,
     Component, EngineApi, EntityId,
 };
@@ -18,7 +18,9 @@ use gold_bsp_client::{
     ensure_brush_material, spawn_brush_children, upload_world, BrushMaterialCache, BrushShaderKind,
     BspBuild, WorldPvs,
 };
-use gold_bsp_common::{brush_styles, map_entities, world_visual_with_textures, STYLE_COUNT};
+use gold_bsp_common::{
+    brush_styles, map_entities, world_visual_with_textures, EntityKv, STYLE_COUNT,
+};
 use gold_game::ride;
 use gold_mdl_client::{ensure_entity, sync_sequences, AnimState};
 use gold_mdl_common::components::StudioModel;
@@ -33,6 +35,8 @@ struct Models {
     pending: Vec<EntityId>,
     uploaded: HashSet<String>,
     failed: HashSet<EntityId>,
+    /// Prefab of the locally owned duelist body: kept off screen (duel only).
+    hide: Option<String>,
 }
 
 impl Models {
@@ -40,9 +44,19 @@ impl Models {
         let w = &api.client_world;
         anim.prune(api);
         let id = StudioModel::index();
+        let net = NetworkEntity::index();
         w.query_into(&[id], &[MultiMesh3D::index()], &mut self.pending);
         for &e in &self.pending {
             if self.failed.contains(&e) {
+                continue;
+            }
+            // The locally owned duelist body is never shown: its owner's
+            // camera sits inside it. Decided on every pass so the first
+            // sync already hides it, before any visual is uploaded.
+            if self.hide.as_ref().is_some_and(|hide| {
+                w.get::<NetworkEntity>(e, net)
+                    .is_some_and(|n| hide == n.prefab_str())
+            }) {
                 continue;
             }
             let Some(model) = w.get::<StudioModel>(e, id) else {
@@ -70,6 +84,99 @@ impl Models {
             }
         }
     }
+}
+
+/// A 64-unit grid on the same plane as the native sandbox hull. Use the
+/// ordinary brush pipeline so depth and decal receivers work as on a map.
+fn sandbox_floor(api: &EngineApi) -> Result<(), String> {
+    use deerpunk_engine_sdk::engine::{
+        material::{DrawMaterial, MaterialHandle},
+        resource::{mesh::Mesh, mesh_handle::MeshHandle},
+    };
+    let mut tile = [0_u8; 64 * 64 * 4];
+    for (i, rgba) in tile.chunks_exact_mut(4).enumerate() {
+        let color = if i % 64 == 0 || i / 64 == 0 {
+            [115, 135, 145, 255]
+        } else {
+            [72, 85, 95, 255]
+        };
+        rgba.copy_from_slice(&color);
+    }
+    api.textures
+        .update_texture_fmt("goldfx://sandbox/grid", 64, 64, &tile, 0)?;
+    let mut mesh = Mesh::quad_uv([-128., -128., 128., 128.]);
+    mesh.indices.reverse();
+    // Brush vertices extend the normal mesh with lightmap UV + four styles.
+    mesh.vertex_size = 56;
+    let mut bytes = Vec::with_capacity(4 * 56);
+    for v in mesh.vertex_bytes.chunks_exact(32) {
+        bytes.extend_from_slice(v);
+        for field in [0_f32, 0., 0., 63., 63., 63.] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    mesh.vertex_bytes = bytes;
+    let handle = api.mesh.create_from_mesh(&mesh);
+    if handle == MeshHandle::INVALID {
+        return Err("sandbox floor mesh upload failed".into());
+    }
+    let mat = api.materials.create(
+        BrushShaderKind::Opaque.shader_uri(),
+        "",
+        br#"[["_BaseMap","goldfx://sandbox/grid"],["_BaseColor",[0.5,0.5,0.5,1.0]]]"#,
+    );
+    if mat == 0 {
+        return Err("sandbox floor material creation failed".into());
+    }
+    let w = &api.client_world;
+    let floor = w.spawn();
+    w.set(
+        floor,
+        TransformComponent::index(),
+        TransformComponent {
+            scale: Vec3::new(16384., 16384., 1.),
+            ..Default::default()
+        },
+    );
+    w.set(
+        floor,
+        Mesh3D::index(),
+        Mesh3D::with_handle(handle).set_local_bounds(mesh.bounds_min, mesh.bounds_max),
+    );
+    w.set(
+        floor,
+        DrawMaterial::index(),
+        DrawMaterial::with_handle(MaterialHandle(mat)),
+    );
+    Ok(())
+}
+
+/// Camera far plane for the loaded map: the worldspawn's positive finite
+/// `MaxRange` (the reference renderer's far key — maps with sky-scale
+/// geometry author it in the hundreds of thousands), else the engine
+/// default.
+fn worldspawn_far(entities: &[EntityKv]) -> f32 {
+    const DEFAULT_FAR: f32 = 16384.0;
+    entities
+        .iter()
+        .find(|e| e.get("classname").map(String::as_str) == Some("worldspawn"))
+        .and_then(|e| e.get("MaxRange"))
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|far| *far > 0.0 && far.is_finite())
+        .unwrap_or(DEFAULT_FAR)
+}
+
+/// Everything [`Scene::load_with`] derives from the BSP world itself. The
+/// native sandbox builds none of it: `WorldPvs::default()`, empty walls and
+/// trains, and effects without hulls.
+struct WorldParts {
+    pvs: WorldPvs,
+    curves: Vec<Vec<u8>>,
+    dark_styles: u64,
+    walls: HashMap<u32, Vec<EntityId>>,
+    trains: Vec<(u32, EntityId)>,
+    effects: effects::Effects,
+    groups: usize,
 }
 
 pub struct Scene {
@@ -141,6 +248,25 @@ impl Scene {
         anim: &mut AnimState,
         server_sentences: bool,
     ) -> Result<Self, String> {
+        Self::load_with(api, path, passenger, anim, server_sentences, |_| {}, None)
+    }
+
+    /// [`Self::load`] with a game hook: `configure` rewrites the parsed
+    /// entity list before the scene consumes it (point-entity prefab
+    /// defaults). `hide_own` names the replica prefab of the locally owned
+    /// duelist body (duel): [`Models::sync`] never displays it, from the
+    /// first frame. The native sandbox (`maps/sandbox.bsp` that is not on
+    /// disk) builds no BSP world: empty sky over the native flat floor,
+    /// with studio models, sound and effects still live.
+    pub fn load_with(
+        api: &EngineApi,
+        path: &Path,
+        passenger: EntityId,
+        anim: &mut AnimState,
+        server_sentences: bool,
+        configure: impl FnOnce(&mut [EntityKv]),
+        hide_own: Option<&str>,
+    ) -> Result<Self, String> {
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -149,7 +275,99 @@ impl Scene {
             .parent()
             .and_then(|p| p.parent())
             .ok_or("invalid map folder")?;
-        let entities = map_entities(path)?;
+        let sandbox = ride::is_sandbox(path);
+        let mut entities = if sandbox {
+            ride::sandbox_entities()
+        } else {
+            map_entities(path)?
+        };
+        configure(&mut entities);
+        let uri = format!("bsp://maps/{name}.bsp");
+        let styles_uri = format!("{uri}#lightstyles");
+        let world = if sandbox {
+            sandbox_floor(api)?;
+            WorldParts {
+                pvs: WorldPvs::default(),
+                curves: Vec::new(),
+                dark_styles: 0,
+                walls: HashMap::new(),
+                trains: Vec::new(),
+                effects: effects::Effects::load(api, root, path, &entities),
+                groups: 0,
+            }
+        } else {
+            Self::build_world(api, name, path, root, &entities)?
+        };
+        let WorldParts {
+            pvs,
+            curves,
+            dark_styles,
+            walls,
+            trains,
+            effects,
+            groups,
+        } = world;
+        let w = &api.client_world;
+        let mut models = Models {
+            root: root.into(),
+            pending: Vec::new(),
+            uploaded: HashSet::new(),
+            failed: HashSet::new(),
+            hide: hide_own.map(str::to_owned),
+        };
+        models.sync(api, anim);
+        let camera = w.spawn();
+        w.set(
+            camera,
+            CameraComponent::index(),
+            CameraComponent {
+                near: 1.,
+                far: worldspawn_far(&entities),
+                fov_y: 70f32.to_radians(),
+                ..Default::default()
+            },
+        );
+        let sound = sound::Sound::load(api, root, path, &entities, server_sentences);
+        let titles = titles::Titles::load(root, &entities);
+        let screen = screen::Screen::load(
+            &entities,
+            w.get::<TransformComponent>(passenger, TransformComponent::index())
+                .map_or(Vec3::ZERO, |t| t.position),
+        );
+        log::info!(
+            "[ride] ready {name}: {} BSP groups, {} studio models",
+            groups,
+            anim.models_loaded()
+        );
+        Ok(Self {
+            pvs,
+            models,
+            camera,
+            passenger,
+            camera_active: false,
+            zoomed: false,
+            walls,
+            trains,
+            effects,
+            sound,
+            titles,
+            screen,
+            styles_uri,
+            curves,
+            dark_styles,
+            time: 0.,
+        })
+    }
+
+    /// Parse and upload the BSP world of `path` (entities already read and
+    /// configured) into the client world.
+    fn build_world(
+        api: &EngineApi,
+        name: &str,
+        path: &Path,
+        root: &Path,
+        entities: &[EntityKv],
+    ) -> Result<WorldParts, String> {
         let uri = format!("bsp://maps/{name}.bsp");
         let mut visual = world_visual_with_textures(path, |tex, w, h, rgba| {
             api.textures
@@ -167,7 +385,7 @@ impl Scene {
         let styles_uri = format!("{uri}#lightstyles");
         let mut curves = std::mem::take(&mut visual.style_curves);
         let mut dark_styles = 0;
-        for e in &entities {
+        for e in entities {
             if !matches!(
                 e.get("classname").map(String::as_str),
                 Some("light" | "light_spot")
@@ -215,7 +433,7 @@ impl Scene {
             .map(|g| g.leaf)
             .collect();
         pvs.on_map_parsed(visual.pvs.take(), &leaves);
-        let mut build = BspBuild::new(visual, brush_styles(&entities));
+        let mut build = BspBuild::new(visual, brush_styles(entities));
         let mut cache = BrushMaterialCache::default();
         for group in &build.visual.groups {
             let style = build.styles.get(&group.model);
@@ -253,11 +471,11 @@ impl Scene {
         pvs.on_worldspawn_added(api, world);
         let mut children = HashMap::new();
         spawn_brush_children(api, &brushes, &mut children);
-        let mut effects = effects::Effects::load(api, root, path, &entities);
-        effects.bind_brushes(api, name, &entities, &build, &mut cache, &children);
+        let mut effects = effects::Effects::load(api, root, path, entities);
+        effects.bind_brushes(api, name, entities, &build, &mut cache, &children);
         let mut walls = HashMap::new();
         let mut train_models = HashSet::new();
-        for e in &entities {
+        for e in entities {
             let Some(index) = gold_game::level::model(e) else {
                 continue;
             };
@@ -285,53 +503,14 @@ impl Scene {
                 }
             }
         }
-        let mut models = Models {
-            root: root.into(),
-            pending: Vec::new(),
-            uploaded: HashSet::new(),
-            failed: HashSet::new(),
-        };
-        models.sync(api, anim);
-        let camera = w.spawn();
-        w.set(
-            camera,
-            CameraComponent::index(),
-            CameraComponent {
-                near: 1.,
-                far: 16384.,
-                fov_y: 70f32.to_radians(),
-                ..Default::default()
-            },
-        );
-        let sound = sound::Sound::load(api, root, path, &entities, server_sentences);
-        let titles = titles::Titles::load(root, &entities);
-        let screen = screen::Screen::load(
-            &entities,
-            w.get::<TransformComponent>(passenger, TransformComponent::index())
-                .map_or(Vec3::ZERO, |t| t.position),
-        );
-        log::info!(
-            "[ride] ready {name}: {} BSP groups, {} studio models",
-            build.mats.len(),
-            anim.models_loaded()
-        );
-        Ok(Self {
+        Ok(WorldParts {
             pvs,
-            models,
-            camera,
-            passenger,
-            camera_active: false,
-            zoomed: false,
+            curves,
+            dark_styles,
             walls,
             trains,
             effects,
-            sound,
-            titles,
-            screen,
-            styles_uri,
-            curves,
-            dark_styles,
-            time: 0.,
+            groups: build.mats.len(),
         })
     }
 
@@ -352,7 +531,7 @@ impl Scene {
         let prev = (self.time * 10.) as usize;
         self.time += dt;
         let tick = (self.time * 10.) as usize;
-        if tick != prev {
+        if tick != prev && !self.curves.is_empty() {
             let mut pixels = [255; STYLE_COUNT * 4];
             for (i, (p, c)) in pixels.chunks_exact_mut(4).zip(&self.curves).enumerate() {
                 p[..3].fill(if self.dark_styles & (1 << i) != 0 {

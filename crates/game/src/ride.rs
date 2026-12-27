@@ -1,6 +1,14 @@
 //! Shared by the two example gamelibs, not the format crates.
 use deerpunk_engine_sdk::user_message;
+use gold_bsp_common::EntityKv;
 use std::path::{Path, PathBuf};
+
+fn kv(pairs: &[(&str, &str)]) -> EntityKv {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
 
 #[user_message(custom, size = -1)]
 pub struct RideSignal<'a>(pub &'a str);
@@ -19,6 +27,30 @@ pub fn initial_map() -> PathBuf {
     std::env::var_os("GOLD_BSP")
         .map(PathBuf::from)
         .expect("launch with gold")
+}
+
+/// The native no-BSP sandbox: `maps/sandbox.bsp` that is not on disk. The
+/// path stays virtual and no file is ever created; a real `sandbox.bsp`
+/// dropped into `maps/` still loads as an ordinary BSP map.
+pub fn is_sandbox(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("sandbox.bsp"))
+        && !path.is_file()
+}
+
+/// Entities of the empty sandbox world. The flat floor at z=0 is provided
+/// natively by the collision hulls. A spawn is the standing hull centre,
+/// not the feet. Start just above the floor, facing +X.
+pub fn sandbox_entities() -> Vec<EntityKv> {
+    vec![
+        kv(&[("classname", "worldspawn")]),
+        kv(&[
+            ("classname", "info_player_start"),
+            ("origin", "0 0 37"),
+            ("angle", "0"),
+        ]),
+    ]
 }
 
 /// Slot names come from the console or the wire, never accept a path.
@@ -47,7 +79,7 @@ fn sibling_map(current: &Path, name: &str) -> Result<PathBuf, String> {
         return Err(format!("invalid map name {name:?}"));
     }
     let path = current.with_file_name(format!("{name}.bsp"));
-    if !path.is_file() {
+    if !(path.is_file() || is_sandbox(&path)) {
         return Err(format!("missing map {}", path.display()));
     }
     Ok(path)

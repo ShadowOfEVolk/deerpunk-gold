@@ -47,6 +47,35 @@ both repositories. Run `cargo run --manifest-path ../deerpunk-halflife/Cargo.tom
 The campaign opens at the main menu; `+map NAME` goes straight into play.
 Starting a map directly gives you an empty inventory. Level transitions
 carry your equipment unless the map explicitly strips it.
+
+For a local two-player duel, run these in separate terminals, host first:
+
+```sh
+cargo run --manifest-path ../deerpunk-halflife/Cargo.toml -- --duel-host +map crossfire
+cargo run --manifest-path ../deerpunk-halflife/Cargo.toml -- --duel-join +map crossfire
+```
+
+Both processes need the same mounted map and an up-to-date engine.
+Before starting the second command, send `frame.resume` to the headless
+host's WebSocket inspector (`127.0.0.1:9017`). Send `duel_bot 1` with
+`cmd.execute` to engage the opponent; `duel_bot 0` stops it. Both players
+start with an MP5, pistol and crowbar. Death respawns the player after two
+seconds. The score shows your frags first. Saves and campaign commands
+are unavailable in a duel.
+
+Use `+map sandbox` at launch or `map sandbox` in the console to open a
+flat practice area without a BSP. If the mounted game has a real
+`sandbox.bsp`, it takes precedence. Use `ent_create monster_zombie 256 0 0`
+or `ent_create weapon_shotgun` to place a monster or pickup. Without
+coordinates, placement follows your aim. Models still come from the
+mounted game. Class files live in `../deerpunk-halflife/gamedir/hl/prefabs`;
+restart after editing defaults. Map properties override class defaults.
+To add a variant, copy a prefab and set `GameClass.name` to the new
+filename stem. Keep `NpcProfile.profile` for the same Lua behavior or
+select another profile from `scripts/npc/profiles.lua`. For a weapon or
+ammo pickup, `PickupGrant.name` selects the lowercase inventory key from
+`scripts/weapons.lua`. Neither variant needs a class-name prefix.
+
 Escape opens the pause menu. Use the mouse or arrows and Enter. Press E
 when the use prompt appears, hold it at chargers, and press Space to jump.
 Movement is predicted locally and corrected by the server. Use `cl_predict 0`
@@ -80,9 +109,9 @@ menu offers Load quicksave when the slot exists. Console `save NAME` and
 Saves live in `../deerpunk-halflife/gamedir/hl/saves` unless `GOLD_SAVE_DIR`
 is set. Load with the same mounted maps and game rules. DeerPunk saves
 are not GoldSrc `.sav` files. Map-triggered checkpoints remain in memory.
-Version 8 saves include in-progress weapon actions, projectiles and pending
-melee strikes. Older slots and slots made with different NPC or weapon
-scripts cannot be loaded.
+Version 9 saves include dynamically created entities, in-progress weapon
+actions, projectiles and pending melee strikes. Older slots and slots made
+with different prefabs, NPC scripts or weapon scripts cannot be loaded.
 
 These libraries target DeerPunk, not the native `hl.exe` plugin ABI.
 

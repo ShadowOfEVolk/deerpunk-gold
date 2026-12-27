@@ -15,8 +15,8 @@
 //! - `lightstyles` → lightstyle animation [`RgbaImage`].
 //!
 //! Payloads are packed as dynamic loads (`type_tag "dynamic"`, inner tags
-//! `mesh` / `texture-image`). Every loader call re-reads the file from disk;
-//! the host resource cache dedupes by URI.
+//! `mesh` / `texture-image`). Map builds use [`BspResource`] and publish
+//! images under these same URIs before resolving materials.
 
 pub mod bspx;
 pub mod components;
@@ -32,21 +32,23 @@ mod lightmap;
 mod mesh;
 mod miptex;
 mod records;
+mod resource;
+pub use resource::BspResource;
 mod surfaces;
 mod visual;
 pub mod wad;
 
 mod brush_convex;
- mod clip;
+mod clip;
 mod shapes;
 mod world_light;
 
-pub use brush_convex::{map_brush_convexes, map_brush_convexes_by_model, BrushConvex};
+pub use brush_convex::{map_brush_convexes, BrushConvex};
 pub use bsp_entities::{parse_entity_blocks, parse_vec3_str, EntityKv};
- pub use clip::{HullHit, PlayerHulls};
+pub use clip::{HullHit, PlayerHulls};
 pub use entities::{
-     brush_styles, entities_from_bytes, map_brush_styles, map_entities, map_model_bounds,
-     model_bounds_from_bytes, BrushStyle,
+    brush_styles, entities_from_bytes, map_brush_styles, map_entities, map_model_bounds,
+    model_bounds_from_bytes, BrushStyle,
 };
 pub use lightmap::{default_style_curves, style_curve, values_texture, STYLE_COUNT};
 pub use loaders::bsp::register_bsp_loader;
@@ -54,15 +56,13 @@ pub use materials::{
     surface_name, SurfaceMaterials, SURFACE_CARPET, SURFACE_CONCRETE, SURFACE_DIRT, SURFACE_METAL,
     SURFACE_WOOD,
 };
-pub use mesh::{map_trimesh, model_mesh, world_mesh};
-pub use shapes::{
-    attach_brush_collider, generate_shapes, BrushBody, BrushShapes,
-};
+pub use mesh::{model_mesh, world_mesh};
+pub use shapes::{attach_brush_collider, generate_shapes_from_resource, BrushBody, BrushShapes};
 pub use surfaces::Surfaces;
-pub use wad::{WadFile, WadTexture};
 pub use visual::{
     world_visual, world_visual_with_textures, TexGroup, WorldVisual, LIGHTMAP_MAX_MIPS,
 };
+pub use wad::{WadFile, WadTexture};
 pub use world_light::{LightProbe, WorldLight};
 
 #[cfg(test)]

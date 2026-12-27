@@ -63,6 +63,42 @@ impl BrushShaderKind {
 pub struct BrushMaterialCache {
     map: Option<String>,
     mats: HashMap<(String, BrushShaderKind, bool, u32), MaterialHandle>,
+    overrides: HashMap<BrushShaderKind, String>,
+    detail: Option<crate::sidecars::SidecarSet>,
+}
+
+impl BrushMaterialCache {
+    /// Map-local WGSL is game content, never code or a path from the BSP.
+    /// A shader pack can supply a shared linear detail atlas in _DataMap0.
+    fn select_map(&mut self, name: &str) {
+        self.map = Some(name.to_owned());
+        self.overrides.clear();
+        self.detail = None;
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return;
+        }
+        let dir = format!("shaders/maps/{name}");
+        if !std::path::Path::new(&dir).is_dir() {
+            return;
+        }
+        use BrushShaderKind::*;
+        for kind in [Opaque, Cutout, Transparent, Additive] {
+            let file = kind.shader_uri().trim_start_matches("file://shaders/");
+            let path = format!("{dir}/{file}");
+            if std::path::Path::new(&path).is_file() {
+                self.overrides.insert(kind, format!("file://{path}"));
+            }
+        }
+        let atlas = format!("{dir}/detail.png");
+        if std::path::Path::new(&atlas).is_file() {
+            self.detail = Some(crate::sidecars::SidecarSet {
+                data_maps: [Some(format!("file://{atlas}")), None, None],
+                ..Default::default()
+            });
+        }
+    }
 }
 
 /// Props JSON of the per-map brush material (`Vec<(String, PropertyValueSer)>`
@@ -169,15 +205,19 @@ pub fn ensure_brush_material(
             api.materials.release(h.0);
         }
         cache.mats.clear();
-        cache.map = None;
+        cache.select_map(map_name);
     }
     let key = (texture.to_owned(), kind, movable, opacity.to_bits());
     if let Some(h) = cache.mats.get(&key) {
         return Some(*h);
     }
-    let props = brush_props_json(map_name, texture, visual, opacity, sidecars.get(texture));
+    let custom = cache.overrides.get(&kind);
+    let maps = custom
+        .and(cache.detail.as_ref())
+        .or_else(|| sidecars.get(texture));
+    let props = brush_props_json(map_name, texture, visual, opacity, maps);
     let handle = api.materials.create(
-        kind.shader_uri(),
+        custom.map_or_else(|| kind.shader_uri(), String::as_str),
         if movable { "MOVABLE_BRUSH" } else { "" },
         props.as_bytes(),
     );
@@ -187,10 +227,10 @@ pub fn ensure_brush_material(
     }
     let first = cache.mats.is_empty();
     cache.mats.insert(key, MaterialHandle(handle));
-    if cache.map.is_none() {
-        cache.map = Some(map_name.to_owned());
-    }
     if first {
+        for (variant, shader) in &cache.overrides {
+            log::info!("[gold-bsp] {variant:?} shader: {shader}");
+        }
         log::info!(
             "[gold-bsp] brush materials for 'maps/{map_name}.bsp' \
              (textures via the bsp:// loader route{}; lm slot stride {})",
