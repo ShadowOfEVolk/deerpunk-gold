@@ -45,7 +45,7 @@ fn vs_main(in: VsIn, @builtin(instance_index) draw_slot: u32) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mu = mesh_mu_slot(in.draw_slot);
-    let mat = materials[mu.material_data.x];
+    let mat = material_at(mu.material_data.x);
     let tex = sample_albedo(mat.albedo_idx, in.uv);
     // Optional end shading (`_Shade` > 0.5 fades toward the end, < -0.5
     // toward the start); 0 disables the term.

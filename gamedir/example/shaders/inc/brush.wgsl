@@ -23,7 +23,7 @@ struct Varying {
     let mu = mesh_mu_slot(slot);
     let world = mu.model * vec4f(p, 1.0);
     return Varying(mesh_clip_from_world(mu.view_proj, world.xyz, mu.camera_pos),
-                   uv, lm, styles, mesh_uniform_slots[slot].material_data.x,
+                   uv, lm, styles, mu.material_data.x,
                    (mu.model * vec4f(normal, 0.0)).xyz);
 }
 
@@ -34,7 +34,7 @@ struct Varying {
 #include "internal://shaders/inc/gbuffer.wgsl"
 
 @fragment fn fs_main(v: Varying) -> GbufferOut {
-    let m = materials[v.material];
+    let m = material_at(v.material);
     let base = sample_albedo(m.albedo_idx, v.uv);
     if base.a < 0.5 { discard; }
     var out = gbuffer_out(v.world_normal, 1.0, base.rgb * m.color.rgb, 0.0);
@@ -47,7 +47,7 @@ struct Varying {
 }
 #else
 @fragment fn fs_main(v: Varying) -> @location(0) vec4f {
-    let m = materials[v.material];
+    let m = material_at(v.material);
     let base = sample_albedo(m.albedo_idx, v.uv);
     if base.a < 0.5 { discard; }
     let lm = tex_index(m.normal_idx);
@@ -56,8 +56,8 @@ struct Varying {
     for (var i = 0u; i < 4u; i++) {
         if i > 0u && v.styles[i] == 63.0 { break; }
         let uv = vec2f(x, v.lm.y + f32(i) * m.params.x);
-        let weight = textureLoad(u_textures[tex_index(m.orm_idx)], vec2i(i32(v.styles[i]), 0), 0).r;
-        light += weight * textureSampleLevel(u_textures[lm], u_sampler_linear, uv, 0.0).rgb;
+        let weight = page_load(tex_index(m.orm_idx), vec2i(i32(v.styles[i]), 0), 0).r;
+        light += weight * page_lod(lm, u_sampler_linear, uv, 0.0).rgb;
     }
     // Decal ink replaces albedo where the DBuffer has coverage (premultiplied).
     let db = decal_sample(v.pos);

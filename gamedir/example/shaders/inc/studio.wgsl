@@ -18,10 +18,10 @@ struct Varying {
     let normal = normalize((model * vec4f(n, 0.0)).xyz);
     let light = 0.52 + 0.34 * dot(normal, normalize(vec3f(0.35, 0.3, 1.0)));
     return Varying(mesh_clip_from_world(mu.view_proj, world.xyz, mu.camera_pos),
-                   uv, light, mesh_uniform_slots[slot].material_data.x);
+                   uv, light, mu.material_data.x);
 }
 @fragment fn fs_main(v: Varying) -> @location(0) vec4f {
-    let base = sample_albedo(materials[v.material].albedo_idx, v.uv);
+    let base = sample_albedo(material_at(v.material).albedo_idx, v.uv);
     if base.a < 0.5 { discard; }
     return vec4f(base.rgb * v.light, base.a);
 }
